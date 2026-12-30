@@ -5,8 +5,10 @@ import json
 import os
 import re
 import tempfile
+import threading
 import unittest
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,6 +25,7 @@ import demo
 import draft
 import graph
 import lawtext
+import providers
 import rules
 import tree
 import view
@@ -59,7 +62,7 @@ def fake_run(instructions, locations=(), model_id="groq/x", finish="stop", amend
     keys = {"GROQ_API_KEY": "test", "DEEPINFRA_API_TOKEN": "test"}
     state = {"text": LAW, "original": LAW, "amendments": amendments, "instructions": [], "sections": [], "problems": []}
     with patch.dict(os.environ, keys), patch.object(ChatGroq, "_generate", generate), patch.object(ChatDeepInfra, "_generate", generate):
-        result = graph.app.invoke(state, config=graph.model_config(model_id))
+        result = graph.app.invoke(state, config=providers.model_config(model_id))
     return result, calls
 
 
@@ -79,7 +82,7 @@ class GraphTest(unittest.TestCase):
     def test_model_is_used_for_every_call(self):
         for model_id, cls in (("groq/openai/x", "ChatGroq"), ("deepinfra/meta/y", "ChatDeepInfra")):
             where = {"passages": ["Rot und rot:"]}
-            _, calls = fake_run([instruction("change", selector="Absatz 1 Satzteil vor Nummer 1", newvalue="Neu:")], [where], model_id)
+            _, calls = fake_run([instruction("change", selector="Absatz 1 Einleitung", newvalue="Neu:")], [where], model_id)
             self.assertEqual(calls, [(cls, model_id.partition("/")[2])] * 2)
 
     def test_change(self):
@@ -109,6 +112,40 @@ class GraphTest(unittest.TestCase):
         self.check({"1a": "Ganz neu."}, instruction("insert", "§ 1", "nach § 1", newvalue="§ 1a\nEins a\nGanz neu."))
         self.check({"1": one.replace("gut.", "gut. Neu.")}, instruction("insert", selector="nach Absatz 1 Satz 1", oldvalue="Satz 1", newvalue="Neu."))
         self.check({"1": one.replace("Abs. 2 Satz 1.", "Abs. 2 Satz 1 und 3.")}, instruction("insert", selector="Absatz 1 Satz 2", oldvalue="Satz 1", newvalue="und 3"))
+
+    def test_new_subsections_as_separate_commands(self):
+        """Modelle machen aus „die folgenden Absätze 2 und 3“ zwei Befehle."""
+        self.check({"1": f"{ABSATZ_1}\n(2) N.\n(3) M.\n(4) Zweiter Absatz."},
+                   instruction("insert", selector="Absatz 2", newvalue="(2) N."), instruction("insert", selector="Absatz 3", newvalue="(3) M."),
+                   instruction("change", selector="Absatz 2", oldvalue="(2)", newvalue="(4)"))
+
+    def test_several_sentences_are_restated_once(self):
+        self.check({"1": ABSATZ_1.replace("Alt ist gut. Am 16. Dezember gilt Abs. 2 Satz 1.", "Neu.") + "\n(2) Zweiter Absatz."},
+                   instruction("change", selector="Absatz 1 Satz 1 und 2", newvalue="Neu."))
+
+    def test_several_units_joined_by_und(self):
+        """Das „d“ in „und“ ist kein Buchstabe d."""
+        self.check({"1": ORIGINAL["1"].replace("1. Apfel,\n2. Birne.", "1. Kiwi,\n2. Nuss.")},
+                   instruction("change", selector="Absatz 1 Nummern 1 und 2", newvalue="1. Kiwi,\n2. Nuss."))
+
+    def test_numbers_missing_from_the_place(self):
+        """Nennt das Modell nur den Absatz, der neue Text aber Nummer 1, ginge sonst die Einleitung verloren."""
+        result, _ = fake_run([instruction("change", selector="Absatz 1", newvalue="1. Neu.")], amendments="Absatz 1 Nummer 1 wird ersetzt: „1. Neu.“")
+        self.assertEqual((result["sections"][0].content, len(result["problems"])), (ORIGINAL["1"], 1))
+
+    def test_place_reported_as_words(self):
+        """„Nummer 1 wird gestrichen“: Manche Modelle nennen die Nummer als Wörter statt als Stelle."""
+        for one, two, new in (("Nummer 1", "Nummer 2", "Nummer 1"), ("Nummer 1", "(2)", "(1)")):
+            result, _ = fake_run([instruction("drop", selector="Absatz 1", oldvalue=one),
+                                  instruction("change", selector="Absatz 1 Nummer 2", oldvalue=two, newvalue=new)],
+                                 amendments="Nummer 1 wird gestrichen. Nummer 2 wird zu Nummer 1.")
+            self.assertIn("rot:\n1. Birne.\nDer Rest", result["sections"][0].content)
+            self.assertEqual(result["problems"], [])
+        # „1“ kann der Absatz oder die Nummer sein. Lieber melden als den ganzen Absatz streichen.
+        result, _ = fake_run([instruction("drop", selector="Absatz 1", oldvalue="1")], amendments="Nummer 1 wird gestrichen.")
+        self.assertEqual((result["sections"][0].content, len(result["problems"])), (ORIGINAL["1"], 1))
+        # In Anführungszeichen und im Text vorhanden: dann sind es Wörter.
+        self.check({"1": ORIGINAL["1"].replace("Satz 1", "Satz 3")}, instruction("change", selector="Absatz 1", oldvalue="Satz 1", newvalue="Satz 3"))
 
     def test_renumber_after_insert(self):
         self.check(
@@ -174,11 +211,119 @@ class GraphTest(unittest.TestCase):
             fake_run([instruction("drop", "§ 2")], finish="length")
 
     def test_model_config_rejects_bad_input(self):
-        for bad in ("", "groq", "groq/", "openai/gpt"):
+        for bad in ("", "groq", "groq/", "mistral/x"):
             with self.assertRaises(ValueError):
-                graph.model_config(bad)
+                providers.model_config(bad)
         with patch.dict(os.environ, {"GROQ_API_KEY": ""}), self.assertRaises(ValueError):
-            graph.model_config("groq/x")
+            providers.model_config("groq/x")
+
+
+class ProviderTest(unittest.TestCase):
+    """Die echten Pakete von Anthropic und OpenAI gegen einen Server auf diesem Rechner"""
+
+    def setUp(self):
+        self.requests, self.reply, self.stop = [], json.dumps({"instructions": [instruction("change", selector="Absatz 1 Satz 1", oldvalue="Alt", newvalue="Neu")]}), None
+        test = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def send(self, status, body, kind="application/json"):
+                self.send_response(status)
+                self.send_header("content-type", kind)
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                key = self.headers.get("x-api-key") or self.headers["authorization"].removeprefix("Bearer ")
+                status = {"gut": 200, "beschränkt": 403, "kaputt": 500}.get(key, 401)
+                self.send(status, json.dumps({"data": [], "object": "list", "has_more": False, "first_id": None, "last_id": None} if status == 200 else {"error": {"message": key}}).encode())
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                test.requests.append((self.path, body))
+                if test.stop == "leer":
+                    return self.send(400, json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": "Your credit balance is too low"}}).encode())
+                self.send(200, *(test.claude(body) if "messages" in self.path else test.gpt(body)))
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.url = f"http://127.0.0.1:{server.server_port}"
+        env = patch.dict(os.environ, {"ANTHROPIC_API_KEY": "gut", "ANTHROPIC_BASE_URL": self.url, "OPENAI_API_KEY": "gut", "OPENAI_BASE_URL": f"{self.url}/v1"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def claude(self, body):
+        events = [
+            {"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "model": body["model"], "content": [],
+                                                  "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 30, "output_tokens": 1}}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": "s"}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": self.reply}},
+            {"type": "content_block_stop", "index": 1},
+            {"type": "message_delta", "delta": {"stop_reason": self.stop or "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 12}},
+            {"type": "message_stop"}]
+        return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode(), "text/event-stream"
+
+    def gpt(self, body):
+        part = {"type": "refusal", "refusal": "nein"} if self.stop == "refusal" else {"type": "output_text", "text": self.reply, "annotations": []}
+        cut = self.stop == "max_tokens"
+        return (json.dumps({
+            "id": "r", "object": "response", "created_at": 0, "model": body["model"], "error": None, "status": "incomplete" if cut else "completed",
+            "incomplete_details": {"reason": "max_output_tokens"} if cut else None, "parallel_tool_calls": True, "tool_choice": "auto", "tools": [],
+            "output": [{"type": "reasoning", "id": "d", "summary": []}, {"type": "message", "id": "m", "role": "assistant", "status": "completed", "content": [part]}],
+            "usage": {"input_tokens": 30, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 12, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 42},
+        }).encode(),)
+
+    MODELS = {"anthropic/claude-opus-5-6": "/v1/messages", "openai/gpt-6.2-sol": "/v1/responses"}
+
+    def attempt(self, model):
+        return benchmark.attempt("Modell liest", model, {"law": LAW, "changes": "In § 1 Absatz 1 Satz 1 wird „Alt“ durch „Neu“ ersetzt.", "expected": ""})
+
+    def test_both_read_an_amendment(self):
+        for model, path in self.MODELS.items():
+            run = self.attempt(model)
+            self.assertEqual((run["error"], run["problems"], run["tokens"]), ("", [], 42), model)
+            self.assertEqual(run["sections"][0]["content"], ORIGINAL["1"].replace("Alt ist", "Neu ist"))
+            sent, body = self.requests[-1]
+            self.assertEqual((sent, body["model"]), (path, model.partition("/")[2]))
+            # Beide APIs lehnen temperature bei neuen Modellen ab.
+            self.assertNotIn("temperature", body)
+        self.assertIs(body["store"], False)
+
+    def test_incomplete_and_refused_answers_stop_the_run(self):
+        for model in self.MODELS:
+            for self.stop, message in (("max_tokens", "unvollständig"), ("refusal", "verweigert")):
+                run = self.attempt(model)
+                self.assertIn(message, run["error"])
+                self.assertFalse(run["outage"])
+
+    def test_empty_account_is_not_the_models_fault(self):
+        self.stop = "leer"
+        self.assertTrue(self.attempt("anthropic/claude-opus-5-6")["outage"])
+
+    def test_connect(self):
+        with tempfile.TemporaryDirectory() as folder:
+            env = Path(folder) / ".env"
+            env.write_text("GROQ_API_KEY=bleibt\n")
+            here = {name: p._replace(api=p.api and f"{self.url}/v1") for name, p in providers.PROVIDERS.items()}
+            with patch.object(providers, "ENV", env), patch.object(providers, "PROVIDERS", here):
+                for provider in here:
+                    for bad in ("", "falsch", "kaputt", "mit leer", "umläut"):
+                        with self.assertRaises(ValueError):
+                            providers.connect(provider, bad)
+                self.assertEqual(env.read_text(), "GROQ_API_KEY=bleibt\n")
+                providers.connect("anthropic", " gut\n")
+                self.assertEqual((os.environ["ANTHROPIC_API_KEY"], env.read_text()), ("gut", "GROQ_API_KEY=bleibt\nANTHROPIC_API_KEY='gut'\n"))
+
+    def test_missing_package_is_explained(self):
+        with patch.dict("sys.modules", {"anthropic": None}):
+            self.assertIn("pip install", self.attempt("anthropic/claude-opus-5-6")["error"])
 
 
 class LawTextTest(unittest.TestCase):
@@ -310,7 +455,7 @@ class DraftTest(unittest.TestCase):
         for case in demo.CASES:
             old = demo.load(case)["original"]
             new = {lawtext.paragraph_key(i): f"{i}\t{t}\n{c}" for i, t, c, _ in lawtext.split_law(old)}
-            new |= {lawtext.paragraph_key(i): f"{i}\t{text.strip()}" for i, text in demo.expected(case).items()}
+            new |= {lawtext.paragraph_key(i): f"{i}\t{text.rstrip()}" for i, text in demo.expected(case).items()}
             result = draft.draft(old, "\n\n".join(new[key] for key in sorted(new, key=lawtext.order)), draft.law_name(old))
             self.assertTrue(result.text, case)
             self.assertEqual(result.failed, [], case)
@@ -355,7 +500,7 @@ class TreeTest(unittest.TestCase):
             sections = draft.sections_of(demo.load(case)["original"])
             text = re.sub(r"<[^>]+>", " ", tree.render(sections, sections, tree.ALL))
             for section in sections:
-                for word in section.content.split()[-3:]:
+                for word in re.sub(r"^(\d+[a-z]*\.|\(\d+[a-z]*\)) ", "", section.content.rsplit("\n", 1)[-1]).split()[-3:]:
                     self.assertIn(html.escape(word), text, case)
 
 
@@ -583,12 +728,73 @@ class BenchmarkTest(unittest.TestCase):
             graph.change("(1) Alt.\n(2) Bleibt.", inst)
 
     def test_rules_on_the_demo_laws(self):
-        for case in demo.CASES:
+        for case in demo.KNOWN:
             data = datasets.read(demo.DEMO / case)
             result = rules.merge(demo.load(case))
             # In nachweisg fehlen dem alten Text die Nummern, das müssen die Regeln melden.
             self.assertEqual(benchmark.score(data, result["sections"]).perfect, not result["problems"], case)
             self.assertEqual(bool(result["problems"]), case == "nachweisg", case)
+
+    def test_repealed_places_may_keep_a_placeholder(self):
+        words = lambda title, content: benchmark.words(graph.LawSection(law="", identifier="§ 1", title=title, content=content), False)
+        self.assertEqual(words("Titel", "1. a,\n2. (weggefallen)\n3. b."), words("Titel", "1. a,\n3. b."))
+        self.assertEqual(words("Titel", "(weggefallen)"), words("(weggefallen)", ""))
+        self.assertNotEqual(words("Titel", "1. a,\n2. alt"), words("Titel", "1. a,"))
+
+    def merged(self, law, *commands, problems=0):
+        """Regeln auf ein kleines Gesetz angewendet: {Paragraph: (Überschrift, Text)}"""
+        text = "Artikel 1\nÄnderung des Testgesetzes\nDas Testgesetz vom 1. Januar 2000 (BGBl. I S. 1) wird wie folgt geändert:\n" + "\n".join(commands)
+        result = rules.merge({"original": "Testgesetz\n\n" + law, "amendments": text})
+        self.assertEqual(len(result["problems"]), problems, result["problems"])
+        return {s.identifier: (s.title, s.content) for s in result["sections"]}
+
+    def test_new_official_wording(self):
+        """Seit 2025: „wird zu“, „wird durch den folgenden ... ersetzt“, „in der Angabe vor“"""
+        law = "§ 1\tEins\n(1) A 5 gilt 5:\n1. x;\n2. y. Und z.\n3. w.\n(2) B.\n(3) C.\n\n§ 2\tZwei\nWeg.\n\n§ 3\tDrei\nBleibt."
+        self.assertEqual(self.merged(law, "1. § 1 wird wie folgt geändert:",
+            "a) In Absatz 1 in der Angabe vor Nummer 1 wird die Angabe „gilt“ durch die Angabe „galt“ ersetzt.",
+            "b) Nach Absatz 1 Nummer 2 Satz 1 wird der folgende Satz eingefügt:\n„Neu.“",
+            "c) Die Absätze 2 und 3 werden durch den folgenden Absatz 2 ersetzt:\n„(2) Das „neue“ D.“",
+            "2. § 2 wird gestrichen.", "3. § 3 wird zu § 2.", "4. In der Überschrift zu § 1 wird die Angabe „Eins“ durch die Angabe „Erstens“ ersetzt."),
+            {"§ 1": ("Erstens", "(1) A 5 galt 5:\n1. x;\n2. y. Neu. Und z.\n3. w.\n(2) Das „neue“ D."), "§ 2": ("Drei", "Bleibt.")})
+
+    def test_several_sections_in_one_command(self):
+        law = "§ 1\tEins\n(1) A alt.\n(2) B alt.\n\n§ 2\tZwei\n(1) C. D alt.\n(2) E alt.\n\n§ 3\tDrei\nF alt."
+        self.assertEqual(self.merged(law, "In § 1 Absatz 2, § 2 Absatz 1 Satz 2 und § 3 wird jeweils die Angabe „alt“ gestrichen."),
+            {"§ 1": ("Eins", "(1) A alt.\n(2) B."), "§ 2": ("Zwei", "(1) C. D.\n(2) E alt."), "§ 3": ("Drei", "F.")})
+
+    def test_last_item_goes_on_after_its_letters(self):
+        law = "§ 1\tEins\nStelle ist\n1. wer\na) x oder\nb) y\nals Amt tut,\n2. wer\na) x oder\nb) y\nals Person tut.\nSatz 1 gilt."
+        self.assertEqual(self.merged(law, "§ 1 Satz 1 Nummer 1 und 2 wird durch die folgenden Nummern 1 und 2 ersetzt:\n„1. ein Amt,\n2. eine Person.“"),
+            {"§ 1": ("Eins", "Stelle ist\n1. ein Amt,\n2. eine Person.\nSatz 1 gilt.")})
+        # Ohne solches Vorbild gehört der Text hinter den Buchstaben zum Satz.
+        law = "§ 1\tEins\nEs gilt, wenn\n1. A,\n2. B oder\na) x\nb) y\nvorliegt."
+        self.assertEqual(self.merged(law, "§ 1 Nummer 2 wird durch die folgende Nummer 2 ersetzt:\n„2. C“"), {"§ 1": ("Eins", "Es gilt, wenn\n1. A,\n2. C\nvorliegt.")})
+
+    def test_inserted_units_before_renumbering(self):
+        law = "§ 1\tEins\n(1) A.\n(2) B:\n1. x,\n1a. y,\n1b. z.\n(3) C.\n\n§ 2\tZwei\nAlt."
+        self.assertEqual(self.merged(law, "1. § 1 wird wie folgt geändert:", "a) Absatz 2 wird wie folgt geändert:",
+            "aa) Nach Nummer 1 wird die folgende Nummer 1a eingefügt:\n„1a. neu,“.", "bb) Die bisherigen Nummern 1a und 1b werden zu den Nummern 1b und 1c.",
+            "b) Nach Absatz 1 werden die folgenden Absätze 2 und 3 eingefügt:\n„(2) N.\n(3) M.“", "c) Die bisherigen Absätze 2 und 3 werden die Absätze 4 und 5.",
+            "2. Nach § 1 wird der folgende § 2 eingefügt:\n„§ 2\nMitte\nNeu.“", "3. Der bisherige § 2 wird § 3."),
+            {"§ 1": ("Eins", "(1) A.\n(2) N.\n(3) M.\n(4) B:\n1. x,\n1a. neu,\n1b. y,\n1c. z.\n(5) C."), "§ 2": ("Mitte", "Neu."), "§ 3": ("Zwei", "Alt.")})
+        # Ohne Umnummerierung gibt es Nummer und Paragraph doppelt, das darf nicht still durchgehen.
+        self.merged(law, "1. Nach § 1 Absatz 2 Nummer 1 wird die folgende Nummer 1a eingefügt:\n„1a. neu,“.", problems=1)
+        self.merged(law, "1. Nach § 1 wird der folgende § 2 eingefügt:\n„§ 2\nMitte\nNeu.“", problems=1)
+
+    def test_rules_report_their_gaps(self):
+        for case in demo.CASES:
+            result = rules.merge(demo.load(case))
+            self.assertTrue(result["problems"] or benchmark.score(datasets.read(demo.DEMO / case), result["sections"]).perfect, case)
+
+    def test_expected_versions_differ_only_where_the_amendment_says(self):
+        for case in demo.CASES:
+            data = datasets.read(demo.DEMO / case)
+            old, new = ({s.identifier: (s.title, s.content) for s in draft.sections_of(data[field])} for field in ("law", "expected"))
+            changed = [key for key in {*old, *new} if old.get(key) != new.get(key)]
+            self.assertTrue(changed, case)
+            for key in changed:
+                self.assertRegex(data["changes"], rf"\b{key[2:]}\b", case)
 
 
 if __name__ == "__main__":

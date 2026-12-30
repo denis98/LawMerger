@@ -9,7 +9,8 @@ Please install the packages from requirements.txt before running the application
 
 
 You can start the application with `streamlit run app.py`.
-Provide the key of the provider you want to use via .env: `DEEPINFRA_API_TOKEN` and/or `GROQ_API_KEY`.
+Connect a provider in the sidebar under "Anbieter verbinden". The app checks the key and stores it in `.env`.
+Or put it there yourself: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY` and/or `DEEPINFRA_API_TOKEN`.
 
 ## What it does
 
@@ -51,12 +52,14 @@ entry to `METHODS` in benchmark.py. From the shell: `python benchmark.py [provid
 ## Switching the language model
 
 Pick a model in the sidebar, or type any other one as `provider/model-id` (e.g. `groq/openai/gpt-oss-20b`).
-Providers are `deepinfra` and `groq`. To add a model to the list permanently, add a line to `MODELS` in graph.py.
+Providers are `anthropic`, `openai`, `groq` and `deepinfra`. To add a model to the list permanently, add a line to `MODELS` in providers.py.
 
 ## Demo cases
 
 Each folder in `demo/` is one case: `law.txt` (old version), `changes.txt` (amendment) and `expected.txt` (official result).
 Add a folder with these three files and it shows up in the app.
+
+There are three groups. `KNOWN` in demo.py lists the nine laws the rules and the prompt were developed on:
 
 | Case | What it covers |
 | --- | --- |
@@ -74,6 +77,26 @@ The amendments are from the Viertes Bürokratieentlastungsgesetz (BGBl. 2024 I N
 gesetze-im-internet.de, the old versions from github.com/bundestag/gesetze. Most laws are excerpts, and so is the amendment in `wpo`.
 
 In `nachweisg`, four words of the official text follow the spelling of the old version, because the two sources differ there.
+
+The other laws were drawn at random (fixed seed) from the acts of 2025 and 2026 in the Bundesgesetzblatt, one law per amending act:
+
+- `FIRST_DRAW` in demo.py, 28 laws from draws 1 to 100. Rules and code were improved on them afterwards.
+- 27 laws from draws 101 to 200. The code was frozen before they were drawn, so the comparison in BAUSTELLEN.md shows how the methods do on
+  unseen texts. The errors found there are fixed by now, so the next independent comparison needs a new draw.
+
+Old and new version are the consecutive states in github.com/QuantLaw/gesetze-im-internet, the amendment is the text from recht.bund.de.
+A draw was kept only if
+
+- the old version is the state named in the first sentence of the amendment,
+- only sections change, no annexes, tables or tables of contents, and the amendment has at most 9000 characters,
+- all commands are already in force in the new version (two laws of the first draw dropped out here).
+
+In the second draw, `grestg`, `marktowmeldv` and `uklag` were left out because another act had changed the same sections.
+
+Long laws are cut to the changed sections and their neighbours. Corrected by hand or by rule: `uzwg` ("Schusswaffen" as in the
+Bundesgesetzblatt), `sgg` (an empty "(5) (weggefallen)" kept), `hkrimdaprv` (heading of § 6 as in the Bundesgesetzblatt), a footnote of the PDF
+removed from the amendment in `awaffv` and `eu_ewrhwv`, and in `sgb_14`, `rheinschpersev`, `zo-_rzte` and `seg` a section that another act changed.
+
 `python -m unittest` runs the tests without API calls.
 
 ## Workflow

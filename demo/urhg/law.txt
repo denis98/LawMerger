@@ -1,0 +1,35 @@
+Urheberrechtsgesetz (Auszug)
+in der Fassung vor der Änderung durch BGBl. 2026 I Nr. 157
+
+§ 54c	Vergütungspflicht des Betreibers von Ablichtungsgeräten
+	(1) Werden Geräte der in § 54 Abs. 1 genannten Art, die im Weg der Ablichtung oder in einem Verfahren vergleichbarer Wirkung vervielfältigen, in Schulen, Hochschulen sowie Einrichtungen der Berufsbildung oder der sonstigen Aus- und Weiterbildung, Forschungseinrichtungen, öffentlichen Bibliotheken, in nicht kommerziellen Archiven oder Einrichtungen im Bereich des Film- oder Tonerbes oder in nicht kommerziellen öffentlich zugänglichen Museen oder in Einrichtungen betrieben, die Geräte für die entgeltliche Herstellung von Ablichtungen bereithalten, so hat der Urheber auch gegen den Betreiber des Geräts einen Anspruch auf Zahlung einer angemessenen Vergütung.
+	(2) Die Höhe der von dem Betreiber insgesamt geschuldeten Vergütung bemisst sich nach der Art und dem Umfang der Nutzung des Geräts, die nach den Umständen, insbesondere nach dem Standort und der üblichen Verwendung, wahrscheinlich ist.
+
+§ 54d	Hinweispflicht
+	Soweit nach § 14 Abs. 2 Satz 1 Nr. 2 Satz 2 des Umsatzsteuergesetzes eine Verpflichtung zur Erteilung einer Rechnung besteht, ist in Rechnungen über die Veräußerung oder ein sonstiges Inverkehrbringen der in § 54 Abs. 1 genannten Geräte oder Speichermedien auf die auf das Gerät oder Speichermedium entfallende Urhebervergütung hinzuweisen.
+
+§ 54e	Meldepflicht
+	(1) Wer Geräte oder Speichermedien in den Geltungsbereich dieses Gesetzes gewerblich einführt oder wiedereinführt, ist dem Urheber gegenüber verpflichtet, Art und Stückzahl der eingeführten Gegenstände der nach § 54h Abs. 3 bezeichneten Empfangsstelle monatlich bis zum zehnten Tag nach Ablauf jedes Kalendermonats schriftlich mitzuteilen.
+	(2) Kommt der Meldepflichtige seiner Meldepflicht nicht, nur unvollständig oder sonst unrichtig nach, kann der doppelte Vergütungssatz verlangt werden.
+
+§ 87a	Begriffsbestimmungen
+	(1) Datenbank im Sinne dieses Gesetzes ist eine Sammlung von Werken, Daten oder anderen unabhängigen Elementen, die systematisch oder methodisch angeordnet und einzeln mit Hilfe elektronischer Mittel oder auf andere Weise zugänglich sind und deren Beschaffung, Überprüfung oder Darstellung eine nach Art oder Umfang wesentliche Investition erfordert. Eine in ihrem Inhalt nach Art oder Umfang wesentlich geänderte Datenbank gilt als neue Datenbank, sofern die Änderung eine nach Art oder Umfang wesentliche Investition erfordert.
+	(2) Datenbankhersteller im Sinne dieses Gesetzes ist derjenige, der die Investition im Sinne des Absatzes 1 vorgenommen hat.
+
+§ 87b	Rechte des Datenbankherstellers
+	(1) Der Datenbankhersteller hat das ausschließliche Recht, die Datenbank insgesamt oder einen nach Art oder Umfang wesentlichen Teil der Datenbank zu vervielfältigen, zu verbreiten und öffentlich wiederzugeben. Der Vervielfältigung, Verbreitung oder öffentlichen Wiedergabe eines nach Art oder Umfang wesentlichen Teils der Datenbank steht die wiederholte und systematische Vervielfältigung, Verbreitung oder öffentliche Wiedergabe von nach Art und Umfang unwesentlichen Teilen der Datenbank gleich, sofern diese Handlungen einer normalen Auswertung der Datenbank zuwiderlaufen oder die berechtigten Interessen des Datenbankherstellers unzumutbar beeinträchtigen.
+	(2) § 10 Abs. 1, § 17 Abs. 2 und § 27 Abs. 2 und 3 gelten entsprechend.
+
+§ 87c	Schranken des Rechts des Datenbankherstellers
+	(1) Die Vervielfältigung eines nach Art oder Umfang wesentlichen Teils einer Datenbank ist zulässig
+	1. zum privaten Gebrauch; dies gilt nicht für eine Datenbank, deren Elemente einzeln mit Hilfe elektronischer Mittel zugänglich sind,
+	2. zu Zwecken der wissenschaftlichen Forschung gemäß § 60c,
+	3. zu Zwecken der Veranschaulichung des Unterrichts und der Lehre gemäß den §§ 60a und 60b,
+	4. zu Zwecken des Text und Data Mining gemäß § 44b,
+	5. zu Zwecken des Text und Data Mining für Zwecke der wissenschaftlichen Forschung gemäß § 60d,
+	6. zu Zwecken der Erhaltung einer Datenbank gemäß § 60e Absatz 1 und 6 und § 60f Absatz 1 und 3.
+	(2) Die Vervielfältigung, Verbreitung und öffentliche Wiedergabe eines nach Art oder Umfang wesentlichen Teils einer Datenbank ist zulässig zur Verwendung in Verfahren vor einem Gericht, einem Schiedsgericht oder einer Behörde sowie für Zwecke der öffentlichen Sicherheit.
+	(3) Die §§ 45b bis 45d sowie 61d bis 61g gelten entsprechend.
+	(4) Die digitale Verbreitung und digitale öffentliche Wiedergabe eines nach Art oder Umfang wesentlichen Teils einer Datenbank ist zulässig für Zwecke der Veranschaulichung des Unterrichts und der Lehre gemäß § 60a.
+	(5) Für die Quellenangabe ist § 63 entsprechend anzuwenden.
+	(6) In den Fällen des Absatzes 1 Nummer 2, 3, 5 und 6 sowie des Absatzes 4 ist § 60g Absatz 1 entsprechend anzuwenden.

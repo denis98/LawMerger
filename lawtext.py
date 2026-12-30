@@ -3,6 +3,8 @@ import re
 from difflib import SequenceMatcher
 
 ENUM = r"(?:\d+[a-z]?\.|[a-z]{1,2}\)|\(\d+[a-z]?\))"
+# Im neuen Wortlaut stehen selbst Zitate: „... auf dem Sicherheitsniveau „hoch“ anerkannt ...“
+QUOTE = r"„(?:[^„“]|„[^„“]*“)*“"
 
 
 class Unresolved(Exception):
@@ -104,7 +106,10 @@ def unused_quotes(amendments, used):
     """Zitate des Änderungsgesetzes, deren Ende in keinem der verwendeten Texte vorkommt."""
     squeeze = lambda text: re.sub(r"[\s\u2010\u2011-]", "", text)
     used = [squeeze(text) for text in used]
-    return [q for q in re.findall(r"„([^“]+)“", amendments) if not any(squeeze(q)[-60:] in text for text in used)]
+    # „... des Gesetzes zur Errichtung einer Stiftung „Erinnerung“ vom 2. August 2000“ ist ein Name.
+    names = re.findall(rf"({QUOTE})\s+vom\s+\d", amendments)
+    quotes = [re.sub(r"^§\s*\d+[a-z]?\s+", "", q[1:-1]) for q in re.findall(QUOTE, amendments) if q != "„“" and q not in names]
+    return [q for q in quotes if not any(squeeze(q)[-60:] in text for text in used)]
 
 
 def subsections(content):
@@ -149,7 +154,7 @@ def inside_item(text, position):
 def sentences(content, start, end):
     """Sätze als [(Anfang, Ende)]. Eine Aufzählung gehört zu dem Satz, der sie einleitet."""
     text = content[:end]
-    start += len(re.match(r"(?:\(\d+[a-z]?\)\s*)?", text[start:])[0])
+    start += len(re.match(rf"(?:\(\d+[a-z]?\)\s*|{ENUM}\s+)?", text[start:])[0])
     spans = []
     for stop in re.finditer(r"[.!?](?=\s+[A-ZÄÖÜ„§])", text):
         before = text[start:stop.start()]
@@ -188,6 +193,10 @@ def items(content, start, end, level):
             # Hinter dem letzten Glied kann der Satz weitergehen, nur Untergliederungen gehören noch dazu.
             deeper = "".join(rf"|{pattern}" for _, pattern in LEVELS[level + 1:])[1:] or "(?!)"
             last = first + re.match(rf"[^\n]*(?:\n(?:{deeper})\s[^\n]*)*", content[first:end]).end()
+            # Geht ein früheres Glied nach seinen Untergliederungen weiter („a) … b) … Vorschriften, die“), dann auch das letzte.
+            resumes = rf"\n(?:{deeper})\s[^\n]*\n(?!{ENUM}\s)\S"
+            if content[last:end].strip() and re.search(rf"\n(?:{deeper})\s", content[first:last]) and any(re.search(resumes, content[a:b]) for _, a, b in result):
+                last = sentences(content, last + 1, end)[0][1]
         result.append((label, first, len(content[:last].rstrip())))
     return result
 
@@ -195,40 +204,114 @@ def items(content, start, end, level):
 NUMBERS = r"\d+(?:\s*(?:,|und|bis)\s*\d+)*"
 
 
+# Eine Nummer oder ein Buchstabe, „am“ und „in“ sind keine
+KEY = r"\b(?:\d+[a-z]?|[a-z]|" + "|".join(c * 2 for c in "abcdefghijklmnopqrstuvwxyz") + r")\b"
+
+
+def named_units(name, text, keys):
+    """'Absätze 2 bis 4', 'Nummer 1 und Nummer 3' -> (Fundstelle, [Nummern]). 'bis' umfasst alles, was es dazwischen in keys gibt."""
+    unit = {"Absatz": "(?:Absatz|Absätze|Absätzen)"}.get(name, f"{name}n?")
+    m = re.search(rf"\b{unit}\s+({KEY}(?:\s*(?:,|und|bis)\s*(?:de[nmr]\s+)?(?:{unit}\s+)?{KEY})*)", text)
+    if not m:
+        return None
+    wanted = []
+    for word, label in re.findall(rf"(bis\s+)?(?:de[nmr]\s+)?(?:{unit}\s+)?({KEY})", m[1]):
+        if word and wanted:
+            wanted += [k for k in keys if label_order(wanted[-1]) < label_order(k) < label_order(label)]
+        wanted.append(label)
+    return m[0], wanted
+
+
+# „im Satzteil vor Nummer 1“, seit 2025 „in der Angabe vor Nummer 1“
+PART = r"(?:Satzteil|Textteil|Angabe|Teil)s?\s+(?:vor|nach)\s+(?:Nummer|Buchstabe|Doppelbuchstabe)\s+\w+"
+
+
 def scope(content, selector):
     """Bereiche, die der Selector nennt, und ob er damit vollständig aufgelöst ist (keine Nummer, kein Satzteil)."""
-    absatz = re.search(r"Absatz\s+(\d+[a-z]?)\b(?!\s*(?:,|und|bis|oder)\s*\d)", selector)
-    satz = re.search(rf"\b(?:Satz|Satzes|Sätze|Sätzen)\s+({NUMBERS})", selector)
-    parts, start, end = subsections(content), 0, len(content)
-    if absatz and parts:
-        start, end = next(((a, b) for key, a, b in parts if key == absatz[1]), (None, None))
-        if start is None:
-            raise Unresolved(f"Absatz {absatz[1]} gibt es nicht")
+    part = re.search(PART, selector)
+    rest = selector.replace(part[0], "") if part else selector
+    satz = re.search(rf"\b(?:Satz|Satzes|Sätze|Sätzen)\s+({NUMBERS})", rest)
+    # „Satz 1 Nummer 5“ ist die Nummer im Satz, „Nummer 5 Satz 1“ der Satz in der Nummer.
+    inner = satz and re.search(r"(?:Nummer|[Bb]uchstabe)\s+\w+\s*,?\s*$", rest[:satz.start()])
+    parts = subsections(content)
+    ranges = [(0, len(content))]
+    absatz = named_units("Absatz", rest, [key for key, _, _ in parts])
+    if absatz:
+        rest = rest.replace(absatz[0], "")
+        if parts:
+            ranges = [next(((a, b) for key, a, b in parts if key == wanted), None) for wanted in absatz[1]]
+            if None in ranges:
+                raise Unresolved(f"Absatz {absatz[1][ranges.index(None)]} gibt es nicht")
+        if re.search(r"\bAbsatz\s+\d", rest):
+            raise Unresolved("Der Befehl nennt mehrere Stellen auf einmal")
     elif satz and parts:
         raise Unresolved("Der Absatz ist nicht angegeben")
-    ranges = [(start, end)]
-    rest = selector.replace(absatz[0], "") if absatz else selector
-    if satz:
-        rest = rest.replace(satz[0], "")
+
+    def pick(ranges):
         wanted = [int(n) for n in re.findall(r"\d+", satz[1])]
         if "bis" in satz[1]:
             wanted = range(wanted[0], wanted[-1] + 1)
-        spans = sentences(content, start, end)
-        if max(wanted) > len(spans):
+        spans = [sentences(content, *span) for span in ranges]
+        if max(wanted) > min(map(len, spans)):
             raise Unresolved(f"Satz {max(wanted)} gibt es nicht")
-        ranges = [spans[n - 1] for n in wanted]
+        return [found[n - 1] for found in spans for n in wanted]
+
+    if satz:
+        rest = rest.replace(satz[0], "")
+        if not inner:
+            ranges = pick(ranges)
     for level, (name, _) in enumerate(LEVELS):
-        named = re.search(rf"\b{name}\s+(\d+[a-z]?|[a-z]{{1,2}})\b(?!\s*(?:,|und|bis|oder)\s*(?:\d|[a-z]\b))", rest)
-        if not named or len(ranges) > 1 or "Satzteil" in rest:
-            continue
+        if len(ranges) > 1 or "Satzteil" in rest:
+            break
         found = items(content, *ranges[0], level)
         keys = [label_order(label) for label, _, _ in found]
+        named = named_units(name, rest, [label.strip(").") for label, _, _ in found])
+        if not named:
+            continue
         # Beim Umnummerieren gibt es eine Nummer kurz doppelt, die erste ist die neue. Fallen die Nummern, sind es mehrere Aufzählungen.
-        hit = next((span for label, *span in found if label.strip(").") == named[1]), None)
-        if hit and keys == sorted(keys):
-            ranges, rest = [tuple(hit)], rest.replace(named[0], "")
-    rest = re.sub(r"§+\s*\d+[a-z]?|\b(?:nach|in|dem|den|der|die|neuen|am|Ende|von)\b|[\s,.]", "", rest, flags=re.I)
+        hits = [next(((a, b) for label, a, b in found if label.strip(").") == wanted), None) for wanted in named[1]]
+        if None not in hits and keys == sorted(keys):
+            ranges, rest = hits, rest.replace(named[0], "")
+    if inner and re.search(r"(?:Nummer|[Bb]uchstabe)", rest):
+        rest += satz[0]
+    elif inner:
+        ranges = pick(ranges)
+    if part and len(ranges) == 1:
+        start, end = ranges[0]
+        _, side, name, wanted = part[0].split()
+        found = items(content, start, end, [name for name, _ in LEVELS].index(name))
+        hit = next(((a, b) for label, a, b in found if label.strip(").") == wanted), None)
+        if hit:
+            start, end = (start, hit[0]) if side == "vor" else (hit[1], end)
+            start += len(content[start:end]) - len(content[start:end].lstrip())
+            end = start + len(content[start:end].rstrip())
+        if not hit or start >= end:
+            rest += part[0]
+        else:
+            ranges = [(start, end)]
+    elif part:
+        rest += part[0]
+    rest = re.sub(r"§+\s*\d+[a-z]?|\b(?:nach|in|im|dem|den|der|die|neuen|am|Ende|von)\b|[\s,.]", "", rest, flags=re.I)
     return ranges, not rest
+
+
+def siblings(content, start):
+    """Glieder derselben Aufzählung ab dem Glied, das bei start beginnt"""
+    level = next(n for n, (_, pattern) in enumerate(LEVELS) if re.match(rf"{pattern}\s", content[start:]))
+    above = "|".join([r"\(\d+[a-z]?\)", *(pattern for _, pattern in LEVELS[:level])])
+    stop = re.search(rf"\n(?:{above})\s", content[start:])
+    return items(content, start, start + stop.start() if stop else len(content), level)
+
+
+def slot(units, new, after=None):
+    """Ende der Einheit, hinter die new gehört, None für ganz vorn. Folgen die bisherigen Nummern noch einmal, zählt nur der Anfang."""
+    first = next((n for n, (label, _, _) in enumerate(units) if label == after), 0)
+    position, last = None, (0, "")
+    for label, _, end in units[first:]:
+        if not last < label_order(label) < label_order(new) and (position is not None or label != after):
+            break
+        position, last = end, label_order(label)
+    return position
 
 
 def missing_sentences(amendments, edits):
@@ -248,20 +331,40 @@ def renumber(content, start, end, old, new):
     lines = {}
     for m in re.finditer(rf"^{ENUM}(?=\s)", content[start:end], re.M):
         lines.setdefault(m[0], []).append(start + m.start())
-    label = re.search(r"\d+|[a-z]", new)[0]
-    previous = new.replace(label, str(int(label) - 1) if label.isdigit() else chr(ord(label) - 1))
-    first = label in ("1", "a")
+    number, letter = re.fullmatch(r"\(?(\d*)([a-z]*)[.)]", new).groups()
+    # Vor 17g steht 17f, vor 17a steht 17, vor bb) steht aa).
+    shifted = "" if number and letter == "a" else "".join(chr(ord(c) - 1) for c in letter)
+    previous = new.replace(number + letter, number + shifted if letter else str(int(number) - 1))
+    first = number + letter in ("1", "a", "aa")
     if old not in lines or not first and not any(p < lines[old][-1] for p in lines.get(previous, [])):
         raise Unresolved(f"Die Nummerierung im Text passt nicht zu {old} → {new}")
     position = lines[old][-1]
     content = content[:position] + new + content[position + len(old):]
-    # Rückt eine Nummer auf einen aufgehobenen Platz nach, entfällt der Platzhalter.
-    return re.sub(rf"^{re.escape(new)} \(weggefallen\)\n(?=(?:.*\n)*?{re.escape(new)}\s)", "", content, flags=re.M)
+    return without_placeholder(content, new, start, end + len(new) - len(old))
+
+
+def without_placeholder(content, label, start=0, end=None):
+    """Rückt eine Nummer auf einen aufgehobenen Platz nach, entfällt dort „(weggefallen)“."""
+    part = content[start:end]
+    if len(re.findall(rf"^{re.escape(label)}\s", part, re.M)) > 1:
+        part = re.sub(rf"^{re.escape(label)} \(weggefallen\)\n|\n{re.escape(label)} \(weggefallen\)$", "", part, count=1, flags=re.M)
+    return content[:start] + part + (content[end:] if end is not None else "")
 
 
 def numbering_ok(content):
-    """Absätze beginnen bei 1 und steigen."""
+    """Absätze beginnen bei 1 und steigen, Aufzählungen steigen oder fangen neu an."""
     keys = [order(key) for key, _, _ in subsections(content)]
+    last = {}
+    for line in content.splitlines():
+        if re.match(r"\(\d+[a-z]?\)\s", line):
+            last = {}
+        level = next((n for n, (_, pattern) in enumerate(LEVELS) if re.match(rf"{pattern}\s", line)), None)
+        if level is None:
+            continue
+        label = line.split()[0].strip(").")
+        if label not in ("1", "a", "aa") and level in last and label_order(label) <= label_order(last[level]):
+            return False
+        last = {n: key for n, key in last.items() if n < level} | {level: label}
     return not keys or keys[0] == (1, "") and all(x < y for x, y in zip(keys, keys[1:]))
 
 
@@ -302,6 +405,7 @@ def insert(content, position, new, after_list=False):
 def split_heading(key, title, text):
     """Trennt '§ 1a' und Überschrift vom neuen Wortlaut eines ganzen Paragraphen."""
     title = "" if title.startswith("§") and paragraph_key(title) == title.strip("§ ") else title
+    title = " ".join(re.sub(rf"^§\s*{key}\s+", "", title).split())
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if lines and re.fullmatch(rf"§\s*{key}", lines[0]):
         lines = lines[1:]

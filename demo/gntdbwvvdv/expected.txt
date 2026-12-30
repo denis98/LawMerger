@@ -1,0 +1,42 @@
+Verordnung über den Vorbereitungsdienst für den gehobenen nichttechnischen Verwaltungsdienst in der Bundeswehrverwaltung (Auszug)
+in der Fassung nach der Änderung durch BGBl. 2026 I Nr. 251
+
+§ 7	Elektronisches Informations- und Kommunikationssystem
+	(1) Die Hochschule kann ein elektronisches Informations- und Kommunikationssystem nutzen, um den Studierenden die Informationen bereitzustellen, die für die Durchführung des Studiums einschließlich der Prüfungsverfahren notwendig sind.
+	(2) Das Informations- und Kommunikationssystem ist so auszugestalten, dass jede Studierende und jeder Studierende
+	1. einen passwortgeschützten persönlichen Zugang erhält und
+	2. ein eigenes Datenprofil anlegen kann.
+	(3) Soweit die Hochschule den Studierenden die für die Organisation und die Durchführung des Studiums einschließlich Prüfungsverfahren notwendigen Informationen über ein elektronisches Informations- und Kommunikationssystem zur Verfügung stellt, obliegt es den Studierenden, diese Informationen aus dem elektronischen Informations- und Kommunikationssystem abzurufen.
+	(4) Die oder der Studierende ist verantwortlich
+	1. für den sorgfältigen Umgang mit ihrem oder seinem Passwort für den Zugang zum elektronischen Informations- und Kommunikationssystem,
+	2. für den Umgang mit den Daten, die sie oder er aus dem Informations- und Kommunikationssystem abruft, sowie
+	3. für die Pflege des eigenen Datenprofils.
+
+§ 8	Auswahlverfahren und Zulassung zum Auswahlverfahren
+	(1) Über die Einstellung in den Vorbereitungsdienst entscheidet die Einstellungsbehörde auf der Grundlage eines Auswahlverfahrens. In diesem wird festgestellt, ob die Bewerberinnen und Bewerber auf Grund ihrer Kenntnisse, Fähigkeiten und persönlichen Eigenschaften für den Vorbereitungsdienst geeignet und befähigt sind. Die Hochschule ist an der Ausgestaltung des Auswahlverfahrens zu beteiligen.
+	(2) Wird die Zahl der am Auswahlverfahren Teilnehmenden nach § 11 Absatz 3 Satz 2 der Bundeslaufbahnverordnung beschränkt, so werden Menschen mit Schwerbehinderung und gleichgestellte behinderte Menschen sowie ehemalige Soldatinnen auf Zeit und Soldaten auf Zeit mit Eingliederungs- oder Zulassungsschein zusätzlich und ohne Beschränkung zum Auswahlverfahren zugelassen, wenn sie die in der Ausschreibung genannten Voraussetzungen erfüllen.
+	(3) Wer zum Auswahlverfahren nicht zugelassen wird, erhält eine schriftliche Ablehnung. Elektronisch eingereichte Bewerbungsunterlagen werden spätestens ein Jahr nach der Ablehnung endgültig gelöscht. Nicht elektronisch eingereichte Bewerbungsunterlagen sowie Ausdrucke elektronisch eingereichter Bewerbungsunterlagen werden spätestens nach Ablauf dieser Frist vernichtet. Originaldokumente werden auf Wunsch zurückgesandt.
+
+§ 9	Anforderungen im Auswahlverfahren und Auswahlinstrumente
+	(1) Im Auswahlverfahren wird festgestellt, inwieweit die Bewerberinnen und Bewerber die Anforderungen an ihre Eignung und Befähigung (Eignungsmerkmale) erfüllen.
+	(2) Die Eignungsmerkmale decken die folgenden Kompetenzbereiche ab:
+	1. Selbstkompetenz,
+	2. Methodenkompetenz,
+	3. Fachkompetenz,
+	4. Sozialkompetenz sowie
+	5. Führungs- und Managementkompetenz.
+	(3) Die Feststellung erfolgt mit Hilfe von Auswahlinstrumenten. Der Einsatz der Auswahlinstrumente kann durch Informationstechnologie unterstützt werden.
+
+§ 37	Bestehen einer Modulprüfung
+	(1) Eine Modulprüfung ist bestanden, wenn in der Gesamtbewertung eine Rangpunktzahl von mindestens 5,00 erreicht worden ist.
+	(2) Ist eine Modulprüfung bestanden worden, so wird die Gesamtbewertung für dieses Modul kaufmännisch auf eine ganze Zahl gerundet.
+
+§ 38	Wiederholung nichtbestandener Modulprüfungen
+	(1) Eine nichtbestandene Modulprüfung kann einmal wiederholt werden.
+	(2) Zwei in der ersten Wiederholung nicht bestandene Modulprüfungen können ein zweites Mal wiederholt werden.
+	(3) Die Wiederholungstermine werden durch das Prüfungsamt festgelegt. Sie sollen im jeweils folgenden Semester liegen.
+
+§ 39	Bestandteile der Abschlussarbeit
+	Die Abschlussarbeit besteht aus
+	1. der Bachelorthesis und
+	2. der Verteidigung der Bachelorthesis.

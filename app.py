@@ -6,10 +6,11 @@ import streamlit as st
 import benchmark
 import datasets
 import tree
-from demo import CASES, DEMO
+from demo import CASES, DEMO, GROUPS
 from draft import draft, law_name, sections_of
-from graph import MODELS, OPERATIONS, app, model_config
+from graph import OPERATIONS, app
 from lawtext import join_law, paragraph_key, split_articles
+from providers import MODELS, PROVIDERS, connect, connected, explain, model_config, provider_of
 from view import CLEAN, CSS, INLINE, SYNOPSIS, markup, render
 
 OWN = "Eigener Text"
@@ -109,6 +110,45 @@ def dataset_panel():
                     st.rerun()
 
 
+def model_choice(widget, label, default):
+    """Auswahlfeld für Modelle, das seine Wahl behält, wenn sich ein Anbieter verbindet"""
+    ready = {name for name in MODELS if connected(provider_of(MODELS[name]))}
+    # Mit den Beschriftungen ändert sich für Streamlit das ganze Feld, die Wahl wandert deshalb von Hand mit.
+    key = f"{label}-{'-'.join(filter(connected, PROVIDERS))}"
+    st.session_state.setdefault(key, st.session_state.get(f"wahl-{label}", default))
+    chosen = widget(label, list(MODELS), key=key, help="🔑 = Der Anbieter ist noch nicht verbunden.",
+                    format_func=lambda name: name if name in ready else f"🔑 {name}")
+    st.session_state[f"wahl-{label}"] = chosen
+    return chosen
+
+
+def connect_panel(needed=()):
+    """Schlüssel der Anbieter prüfen und speichern. needed: Anbieter der gewählten Modelle"""
+    missing = [provider for provider in needed if provider in PROVIDERS and not connected(provider)]
+    # Fehlt ein anderer Schlüssel, ist es ein neues Feld. Sonst bliebe der zuletzt gewählte Anbieter stehen.
+    state = "-".join(missing)
+    with model_box.expander("Anbieter verbinden", expanded=bool(missing), icon=":material/key:"):
+        provider = st.selectbox("Anbieter", list(PROVIDERS), index=list(PROVIDERS).index(missing[0]) if missing else 0, key=f"anbieter-{state}",
+                                format_func=lambda p: f"{PROVIDERS[p].name} ✓" if connected(p) else f"🔑 {PROVIDERS[p].name}", help="✓ = verbunden, 🔑 = Schlüssel fehlt noch")
+        chosen = PROVIDERS[provider]
+        with st.form(f"verbinden-{provider}", border=False):
+            key = st.text_input("Neuer API-Schlüssel" if connected(provider) else "API-Schlüssel", type="password", key=f"schluessel-{provider}-{st.session_state.get('verbindungen', 0)}")
+            sent = st.form_submit_button("Prüfen und ersetzen" if connected(provider) else "Prüfen und verbinden", use_container_width=True)
+        st.caption(f"[Schlüssel bei {chosen.name} anlegen]({chosen.page}). Er wird nur in der Datei .env auf diesem Rechner gespeichert. "
+                   "Die Nutzung rechnet der Anbieter mit dir ab.")
+        if sent:
+            try:
+                with st.spinner("Der Schlüssel wird geprüft …"):
+                    connect(provider, key)
+            except ValueError as e:
+                st.error(str(e))
+            else:
+                # Ein neuer Name leert das Feld, der Schlüssel bleibt nicht im Browser stehen.
+                st.session_state["verbindungen"] = st.session_state.get("verbindungen", 0) + 1
+                st.session_state["hinweis"] = f"{chosen.name} ist verbunden."
+                st.rerun()
+
+
 def text_field(label, name, **options):
     """Textfeld, dessen Inhalt auch erhalten bleibt, während eine andere Ansicht offen ist."""
     texts = st.session_state.setdefault("texts", {})
@@ -121,13 +161,14 @@ def text_field(label, name, **options):
 
 def merge_view(case):
     """Hinweg: Gesetz + Änderungsgesetz -> neue Fassung"""
-    model_name = model_box.selectbox("Sprachmodell", list(MODELS))
+    model_name = model_choice(model_box.selectbox, "Sprachmodell", next(iter(MODELS)))
     custom_model = model_box.text_input(
         "Anderes Modell (optional)",
         placeholder="groq/openai/gpt-oss-20b",
-        help="Format: anbieter/modell-id, Anbieter: deepinfra oder groq. Hat Vorrang vor der Auswahl oben.",
+        help=f"Format: anbieter/modell-id, Anbieter: {', '.join(PROVIDERS)}. Hat Vorrang vor der Auswahl oben.",
     )
     model_id = custom_model.strip() or MODELS[model_name]
+    connect_panel([provider_of(model_id)])
     if case == OWN:
         left, right = st.columns(2)
         with left:
@@ -170,7 +211,7 @@ def merge_view(case):
             run(slot, state, model_id)
             st.rerun()
         except Exception as e:
-            st.error(f"Lauf mit {model_id} abgebrochen: {e}")
+            st.error(f"Lauf mit {model_id} abgebrochen: {explain(e)}")
     result = st.session_state.get("result")
     # Ein Ergebnis bleibt stehen, bis sich eine Eingabe ändert.
     if result and result["source"] == source and not started:
@@ -296,14 +337,27 @@ def compare_view(case):
     with st.expander("Neuer Vergleich", expanded=not benchmark.saved()):
         methods = st.multiselect("Methoden", list(benchmark.METHODS), list(benchmark.METHODS))
         st.caption("  \n".join(f"**{name}:** {method.description}" for name, method in benchmark.METHODS.items()))
-        models = st.multiselect("Sprachmodelle", list(MODELS), [name for name in MODELS if MODELS[name].startswith("groq/")][:2])
-        custom = st.text_input("Weitere Modelle (optional)", placeholder="groq/openai/gpt-oss-20b, deepinfra/…", help="anbieter/modell-id, mehrere mit Komma getrennt")
-        laws = st.multiselect("Gesetze", list(data), list(data), help="Eigene Datensätze erscheinen hier, wenn sie Änderungsgesetz und neue Fassung enthalten.")
+        models = model_choice(st.multiselect, "Sprachmodelle", [name for name in MODELS if connected(provider_of(MODELS[name]))][:2])
+        custom = st.text_input("Weitere Modelle (optional)", placeholder="anthropic/claude-opus-5-5, openai/…", help="anbieter/modell-id, mehrere mit Komma getrennt")
+        groups = {f"{group} ({len(cases)})": [names[case] for case in cases] for group, cases in GROUPS.items()}
+        if own := [name for name in data if name.endswith("(eigener Datensatz)")]:
+            groups[f"Eigene Datensätze ({len(own)})"] = own
+        chosen = st.pills("Gesetze", list(groups), selection_mode="multi", default=list(groups)[:1], help=(
+            "Was die Methoden bei fremden Texten leisten, zeigt die zweite Auslosung. An den anderen beiden Gruppen sind Regeln, Prompt und "
+            "Code entstanden oder nachgebessert worden, dort schneiden sie zu gut ab. Eigene Datensätze brauchen Änderungsgesetz und neue Fassung."))
+        laws = [name for group in chosen for name in groups[group]]
+        with st.popover("Einzelne Gesetze wählen"):
+            laws = st.multiselect("Diese Gesetze messen", list(data), laws)
         repeats = st.number_input("Läufe je Gesetz und Modell", 1, 5, 1, help="Modelle antworten nicht immer gleich. Mehrere Läufe zeigen, wie stark sie schwanken.")
         model_ids = list(dict.fromkeys([MODELS[name] for name in models] + [part.strip() for part in custom.split(",") if part.strip()]))
+        needed = list(dict.fromkeys(map(provider_of, model_ids))) if any(benchmark.METHODS[method].needs_model for method in methods) else []
+        connect_panel(needed)
+        missing = [PROVIDERS[provider].name for provider in needed if provider in PROVIDERS and not connected(provider)]
         asking = sum(benchmark.METHODS[method].needs_model for method in methods) * len(model_ids) * len(laws) * repeats
-        st.caption(f"{asking} Läufe mit Sprachmodell. Sie verbrauchen dein Kontingent beim Anbieter." if asking else "Ohne Sprachmodell.")
-        started = st.button("Vergleich starten", type="primary", disabled=not laws or not benchmark.variants(methods, model_ids))
+        st.caption(f"{asking} Läufe mit Sprachmodell. Sie verbrauchen dein Guthaben oder Kontingent beim Anbieter." if asking else "Ohne Sprachmodell.")
+        if missing:
+            st.warning(f"Noch nicht verbunden: {', '.join(missing)}. Das geht in der Seitenleiste unter „Anbieter verbinden“.")
+        started = st.button("Vergleich starten", type="primary", disabled=bool(missing) or not laws or not benchmark.variants(methods, model_ids))
     slot = st.empty()
     if started:
         with slot.container():
@@ -318,7 +372,7 @@ def compare_view(case):
         return
     if st.session_state.get("vergleich") not in saved:
         st.session_state["vergleich"] = saved[0]
-    report = benchmark.load(st.selectbox("Ergebnis vom", saved, key="vergleich", format_func=lambda name: name.replace(".", ":")))
+    report = benchmark.load(st.selectbox("Ergebnis vom", saved, key="vergleich", format_func=result_label))
     if len(report["runs"]) < report["planned"]:
         st.warning(f"Dieser Vergleich ist unvollständig, {len(report['runs'])} von {report['planned']} Läufen sind fertig. "
                    "Die Zeilen beruhen auf verschiedenen Gesetzen und lassen sich nicht direkt vergleichen.")
@@ -328,14 +382,15 @@ def compare_view(case):
                "bei einer Störung des Anbieters zählt er nicht. Die Zeit enthält Wartezeiten beim Anbieter.")
 
     st.write("#### Je Gesetz")
-    titles = list(dict.fromkeys(map(benchmark.title, report["runs"])))
-    cell = lambda law, title: " / ".join(benchmark.verdict(report, run) for run in sorted(report["runs"], key=lambda r: r["run"])
+    place = {(row["Methode"], row["Modell"]): number for number, row in enumerate(benchmark.summary(report))}
+    titles = sorted(set(map(benchmark.title, report["runs"])), key=lambda title: place[tuple((title + " · keins").split(" · ")[:2])])
+    badge = lambda text: f'<span class="tag {"new" if text == "✓" else "open" if text == "abgebrochen" else "gone"}">{html.escape(text)}</span>'
+    cell = lambda law, title: " ".join(badge(benchmark.verdict(report, run)) for run in sorted(report["runs"], key=lambda r: r["run"])
                                          if run["case"] == law and benchmark.title(run) == title)
-    color = lambda text: "" if not text else "new" if set(text) <= set("✓ /") else "open" if "abgebrochen" in text else "gone"
-    head = "".join(f"<th>{'<br>'.join(html.escape(part) for part in title.split(' · '))}</th>" for title in sorted(titles))
+    head = "".join(f"<th>{'<br>'.join(html.escape(part) for part in title.split(' · '))}</th>" for title in titles)
     rows = "".join(f"<tr><th>{html.escape(law)}</th>" + "".join(
-        f'<td><span class="tag {color(text)}">{html.escape(text)}</span></td>' for title in sorted(titles) for text in [cell(law, title)]) + "</tr>" for law in report["cases"])
-    st.html(f'<div class="tree matrix"><table><thead><tr><th>Gesetz</th>{head}</tr></thead><tbody>{rows}</tbody></table></div>')
+        f"<td>{cell(law, title)}</td>" for title in titles) + "</tr>" for law in report["cases"])
+    st.html(f'<div class="tree matrix" lang="de"><table><thead><tr><th>Gesetz</th>{head}</tr></thead><tbody>{rows}</tbody></table></div>')
 
     st.write("#### Fehler ansehen")
     flawed = [run for run in report["runs"] if benchmark.verdict(report, run) != "✓"]
@@ -354,6 +409,12 @@ def compare_view(case):
     st.caption("Abweichung vom Soll: Rot fehlt im Ergebnis, Grün steht nur im Ergebnis.")
     body, _ = render(*benchmark.deviation(report["cases"][run["case"]], run), INLINE, True)
     st.html(body)
+
+
+def result_label(name):
+    report = benchmark.load(name)
+    group = next((group for group, cases in GROUPS.items() if set(report["cases"]) == {names[case] for case in cases}), "eigene Auswahl")
+    return f"{name.replace('.', ':')} · {len(report['cases'])} Gesetze, {group}"
 
 
 def show_summary(place, report):
@@ -377,7 +438,7 @@ if st.session_state.get("auswahl") not in [OWN, *names]:
 # Beim Vergleich fehlt das Auswahlfeld. Ohne diese Zuweisung zeigt es danach den ersten Eintrag statt der Wahl.
 case = st.session_state["auswahl"] = st.session_state["auswahl"]
 if VIEWS[view] is not compare_view:
-    case = choice_box.selectbox("Gesetz", [OWN, *(n for n in names if n.startswith(SAVED)), *CASES], key="auswahl", format_func=lambda c: names.get(c, c))
+    case = choice_box.selectbox("Gesetz", [OWN, *(n for n in names if n.startswith(SAVED)), *sorted(CASES, key=lambda c: names[c].casefold())], key="auswahl", format_func=lambda c: names.get(c, c))
 with manage_box:
     dataset_panel()
 VIEWS[view](case)

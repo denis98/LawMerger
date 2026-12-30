@@ -10,6 +10,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from difflib import SequenceMatcher
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, NamedTuple
 
@@ -18,8 +19,9 @@ from langchain_core.prompts import ChatPromptTemplate
 
 import rules
 from draft import sections_of
-from graph import MODELS, LawSection, app, checked_llm, model_config
+from graph import LawSection, app, checked_llm
 from lawtext import paragraph_key, without_page_headers
+from providers import MODELS, NotConnected, model_config
 
 FOLDER = Path(__file__).parent / "vergleiche"
 
@@ -66,15 +68,22 @@ METHODS = {
 LIST_LABEL = r"^\s*(?:\d+[a-z]?\.|[a-z]{1,2}\))\s"
 
 
+GONE = re.compile(r"^\s*(?:\(\d+[a-z]*\)|\d+[a-z]*\.|[a-z]+\))?\s*\(weggefallen\)[.,;]?\s*$", re.M)
+
+
 def words(section, loose):
     if section is None:
-        return []
-    text = f"{section.title}\n{section.content}".replace("(weggefallen)", "")
+        return ()
+    # Ob an der Stelle einer Streichung „3c. (weggefallen)“ steht oder nichts, ist nur eine Frage der Darstellung.
+    text = GONE.sub("", f"{section.title}\n{section.content}").replace("(weggefallen)", "")
+    if "(weggefallen)" in section.title or section.content.strip() and not GONE.sub("", section.content).strip():
+        return ()
     if loose:
         text = re.sub(LIST_LABEL, "", text, flags=re.M)
-    return re.sub("[\u2010\u2011]", "-", text).split()
+    return tuple(re.sub("[\u2010\u2011]", "-", text).split())
 
 
+@lru_cache(maxsize=20000)  # Die Ansicht bewertet jeden Lauf bei jedem Aufbau der Seite neu.
 def edits(old, new):
     """Alle Textstellen, an denen new von old abweicht"""
     return Counter((a, b, tuple(new[c:d])) for kind, a, b, c, d in SequenceMatcher(None, old, new, autojunk=False).get_opcodes() if kind != "equal")
@@ -91,10 +100,13 @@ class Score(NamedTuple):
         return not self.wrong
 
 
+parsed = lru_cache(maxsize=500)(sections_of)
+
+
 def aligned(data, sections):
     """Je Paragraph (Nummer, alt, Soll, Ergebnis, ohne Aufzählungszeichen vergleichen?)"""
     old, target, got = ({paragraph_key(s.identifier): s for s in part}
-                        for part in (sections_of(data["law"]), sections_of(data["expected"]), sections))
+                        for part in (parsed(data["law"]), parsed(data["expected"]), sections))
     for key in dict.fromkeys([*old, *target, *got]):
         # Manche Quellen lassen die Aufzählungszeichen im alten Text weg. Dann kann sie auch das Ergebnis nicht haben.
         loose = bool(key in old and key in target and not re.search(LIST_LABEL, old[key].content, re.M) and re.search(LIST_LABEL, target[key].content, re.M))
@@ -120,7 +132,7 @@ def score(data, sections):
 def outage(error):
     """Liegt es am Anbieter (Schlüssel, Kontingent, Verbindung) und nicht am Modell?"""
     status = getattr(error, "status_code", None) or 0
-    return status in (401, 403, 404, 429) or status >= 500 or bool(re.search("Connect|Timeout", type(error).__name__)) or "fehlt" in str(error) and ".env" in str(error)
+    return status in (401, 403, 404, 429) or status >= 500 or bool(re.search("Connect|Timeout", type(error).__name__)) or isinstance(error, NotConnected) or "credit balance" in str(error)
 
 
 def attempt(method, model, data):
@@ -138,8 +150,8 @@ def attempt(method, model, data):
             result["outage"] = outage(e)
             wait = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", str(e))
             seconds = int(wait[1] or 0) * 60 + float(wait[2]) if wait else 15
-            # Minutenlimit abwarten, Tageslimit nicht.
-            if left and getattr(e, "status_code", 0) == 429 and seconds < 90:
+            # Minutenlimit abwarten, Tageslimit und leeres Guthaben nicht.
+            if left and getattr(e, "status_code", 0) == 429 and seconds < 90 and "insufficient_quota" not in str(e):
                 time.sleep(seconds + 1)
                 continue
         result["seconds"] = round(time.monotonic() - start, 1)
