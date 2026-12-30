@@ -5,8 +5,10 @@ import json
 import os
 import re
 import tempfile
+import threading
 import unittest
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,6 +25,7 @@ import demo
 import draft
 import graph
 import lawtext
+import providers
 import rules
 import tree
 import view
@@ -59,7 +62,7 @@ def fake_run(instructions, locations=(), model_id="groq/x", finish="stop", amend
     keys = {"GROQ_API_KEY": "test", "DEEPINFRA_API_TOKEN": "test"}
     state = {"text": LAW, "original": LAW, "amendments": amendments, "instructions": [], "sections": [], "problems": []}
     with patch.dict(os.environ, keys), patch.object(ChatGroq, "_generate", generate), patch.object(ChatDeepInfra, "_generate", generate):
-        result = graph.app.invoke(state, config=graph.model_config(model_id))
+        result = graph.app.invoke(state, config=providers.model_config(model_id))
     return result, calls
 
 
@@ -208,11 +211,119 @@ class GraphTest(unittest.TestCase):
             fake_run([instruction("drop", "§ 2")], finish="length")
 
     def test_model_config_rejects_bad_input(self):
-        for bad in ("", "groq", "groq/", "openai/gpt"):
+        for bad in ("", "groq", "groq/", "mistral/x"):
             with self.assertRaises(ValueError):
-                graph.model_config(bad)
+                providers.model_config(bad)
         with patch.dict(os.environ, {"GROQ_API_KEY": ""}), self.assertRaises(ValueError):
-            graph.model_config("groq/x")
+            providers.model_config("groq/x")
+
+
+class ProviderTest(unittest.TestCase):
+    """Die echten Pakete von Anthropic und OpenAI gegen einen Server auf diesem Rechner"""
+
+    def setUp(self):
+        self.requests, self.reply, self.stop = [], json.dumps({"instructions": [instruction("change", selector="Absatz 1 Satz 1", oldvalue="Alt", newvalue="Neu")]}), None
+        test = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def send(self, status, body, kind="application/json"):
+                self.send_response(status)
+                self.send_header("content-type", kind)
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                key = self.headers.get("x-api-key") or self.headers["authorization"].removeprefix("Bearer ")
+                status = {"gut": 200, "beschränkt": 403, "kaputt": 500}.get(key, 401)
+                self.send(status, json.dumps({"data": [], "object": "list", "has_more": False, "first_id": None, "last_id": None} if status == 200 else {"error": {"message": key}}).encode())
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                test.requests.append((self.path, body))
+                if test.stop == "leer":
+                    return self.send(400, json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": "Your credit balance is too low"}}).encode())
+                self.send(200, *(test.claude(body) if "messages" in self.path else test.gpt(body)))
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.url = f"http://127.0.0.1:{server.server_port}"
+        env = patch.dict(os.environ, {"ANTHROPIC_API_KEY": "gut", "ANTHROPIC_BASE_URL": self.url, "OPENAI_API_KEY": "gut", "OPENAI_BASE_URL": f"{self.url}/v1"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def claude(self, body):
+        events = [
+            {"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "model": body["model"], "content": [],
+                                                  "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 30, "output_tokens": 1}}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": "s"}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": self.reply}},
+            {"type": "content_block_stop", "index": 1},
+            {"type": "message_delta", "delta": {"stop_reason": self.stop or "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 12}},
+            {"type": "message_stop"}]
+        return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode(), "text/event-stream"
+
+    def gpt(self, body):
+        part = {"type": "refusal", "refusal": "nein"} if self.stop == "refusal" else {"type": "output_text", "text": self.reply, "annotations": []}
+        cut = self.stop == "max_tokens"
+        return (json.dumps({
+            "id": "r", "object": "response", "created_at": 0, "model": body["model"], "error": None, "status": "incomplete" if cut else "completed",
+            "incomplete_details": {"reason": "max_output_tokens"} if cut else None, "parallel_tool_calls": True, "tool_choice": "auto", "tools": [],
+            "output": [{"type": "reasoning", "id": "d", "summary": []}, {"type": "message", "id": "m", "role": "assistant", "status": "completed", "content": [part]}],
+            "usage": {"input_tokens": 30, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 12, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 42},
+        }).encode(),)
+
+    MODELS = {"anthropic/claude-opus-5-6": "/v1/messages", "openai/gpt-6.2-sol": "/v1/responses"}
+
+    def attempt(self, model):
+        return benchmark.attempt("Modell liest", model, {"law": LAW, "changes": "In § 1 Absatz 1 Satz 1 wird „Alt“ durch „Neu“ ersetzt.", "expected": ""})
+
+    def test_both_read_an_amendment(self):
+        for model, path in self.MODELS.items():
+            run = self.attempt(model)
+            self.assertEqual((run["error"], run["problems"], run["tokens"]), ("", [], 42), model)
+            self.assertEqual(run["sections"][0]["content"], ORIGINAL["1"].replace("Alt ist", "Neu ist"))
+            sent, body = self.requests[-1]
+            self.assertEqual((sent, body["model"]), (path, model.partition("/")[2]))
+            # Beide APIs lehnen temperature bei neuen Modellen ab.
+            self.assertNotIn("temperature", body)
+        self.assertIs(body["store"], False)
+
+    def test_incomplete_and_refused_answers_stop_the_run(self):
+        for model in self.MODELS:
+            for self.stop, message in (("max_tokens", "unvollständig"), ("refusal", "verweigert")):
+                run = self.attempt(model)
+                self.assertIn(message, run["error"])
+                self.assertFalse(run["outage"])
+
+    def test_empty_account_is_not_the_models_fault(self):
+        self.stop = "leer"
+        self.assertTrue(self.attempt("anthropic/claude-opus-5-6")["outage"])
+
+    def test_connect(self):
+        with tempfile.TemporaryDirectory() as folder:
+            env = Path(folder) / ".env"
+            env.write_text("GROQ_API_KEY=bleibt\n")
+            here = {name: p._replace(api=p.api and f"{self.url}/v1") for name, p in providers.PROVIDERS.items()}
+            with patch.object(providers, "ENV", env), patch.object(providers, "PROVIDERS", here):
+                for provider in here:
+                    for bad in ("", "falsch", "kaputt", "mit leer", "umläut"):
+                        with self.assertRaises(ValueError):
+                            providers.connect(provider, bad)
+                self.assertEqual(env.read_text(), "GROQ_API_KEY=bleibt\n")
+                providers.connect("anthropic", " gut\n")
+                self.assertEqual((os.environ["ANTHROPIC_API_KEY"], env.read_text()), ("gut", "GROQ_API_KEY=bleibt\nANTHROPIC_API_KEY='gut'\n"))
+
+    def test_missing_package_is_explained(self):
+        with patch.dict("sys.modules", {"anthropic": None}):
+            self.assertIn("pip install", self.attempt("anthropic/claude-opus-5-6")["error"])
 
 
 class LawTextTest(unittest.TestCase):

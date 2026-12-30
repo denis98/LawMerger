@@ -19,8 +19,9 @@ from langchain_core.prompts import ChatPromptTemplate
 
 import rules
 from draft import sections_of
-from graph import MODELS, LawSection, app, checked_llm, model_config
+from graph import LawSection, app, checked_llm
 from lawtext import paragraph_key, without_page_headers
+from providers import MODELS, NotConnected, model_config
 
 FOLDER = Path(__file__).parent / "vergleiche"
 
@@ -131,7 +132,7 @@ def score(data, sections):
 def outage(error):
     """Liegt es am Anbieter (Schlüssel, Kontingent, Verbindung) und nicht am Modell?"""
     status = getattr(error, "status_code", None) or 0
-    return status in (401, 403, 404, 429) or status >= 500 or bool(re.search("Connect|Timeout", type(error).__name__)) or "fehlt" in str(error) and ".env" in str(error)
+    return status in (401, 403, 404, 429) or status >= 500 or bool(re.search("Connect|Timeout", type(error).__name__)) or isinstance(error, NotConnected) or "credit balance" in str(error)
 
 
 def attempt(method, model, data):
@@ -149,8 +150,8 @@ def attempt(method, model, data):
             result["outage"] = outage(e)
             wait = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", str(e))
             seconds = int(wait[1] or 0) * 60 + float(wait[2]) if wait else 15
-            # Minutenlimit abwarten, Tageslimit nicht.
-            if left and getattr(e, "status_code", 0) == 429 and seconds < 90:
+            # Minutenlimit abwarten, Tageslimit und leeres Guthaben nicht.
+            if left and getattr(e, "status_code", 0) == 429 and seconds < 90 and "insufficient_quota" not in str(e):
                 time.sleep(seconds + 1)
                 continue
         result["seconds"] = round(time.monotonic() - start, 1)

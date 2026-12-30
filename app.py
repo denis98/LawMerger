@@ -8,8 +8,9 @@ import datasets
 import tree
 from demo import CASES, DEMO, GROUPS
 from draft import draft, law_name, sections_of
-from graph import MODELS, OPERATIONS, app, model_config
+from graph import OPERATIONS, app
 from lawtext import join_law, paragraph_key, split_articles
+from providers import MODELS, PROVIDERS, connect, connected, explain, model_config, provider_of
 from view import CLEAN, CSS, INLINE, SYNOPSIS, markup, render
 
 OWN = "Eigener Text"
@@ -109,6 +110,45 @@ def dataset_panel():
                     st.rerun()
 
 
+def model_choice(widget, label, default):
+    """Auswahlfeld für Modelle, das seine Wahl behält, wenn sich ein Anbieter verbindet"""
+    ready = {name for name in MODELS if connected(provider_of(MODELS[name]))}
+    # Mit den Beschriftungen ändert sich für Streamlit das ganze Feld, die Wahl wandert deshalb von Hand mit.
+    key = f"{label}-{'-'.join(filter(connected, PROVIDERS))}"
+    st.session_state.setdefault(key, st.session_state.get(f"wahl-{label}", default))
+    chosen = widget(label, list(MODELS), key=key, help="🔑 = Der Anbieter ist noch nicht verbunden.",
+                    format_func=lambda name: name if name in ready else f"🔑 {name}")
+    st.session_state[f"wahl-{label}"] = chosen
+    return chosen
+
+
+def connect_panel(needed=()):
+    """Schlüssel der Anbieter prüfen und speichern. needed: Anbieter der gewählten Modelle"""
+    missing = [provider for provider in needed if provider in PROVIDERS and not connected(provider)]
+    # Fehlt ein anderer Schlüssel, ist es ein neues Feld. Sonst bliebe der zuletzt gewählte Anbieter stehen.
+    state = "-".join(missing)
+    with model_box.expander("Anbieter verbinden", expanded=bool(missing), icon=":material/key:"):
+        provider = st.selectbox("Anbieter", list(PROVIDERS), index=list(PROVIDERS).index(missing[0]) if missing else 0, key=f"anbieter-{state}",
+                                format_func=lambda p: f"{PROVIDERS[p].name} ✓" if connected(p) else f"🔑 {PROVIDERS[p].name}", help="✓ = verbunden, 🔑 = Schlüssel fehlt noch")
+        chosen = PROVIDERS[provider]
+        with st.form(f"verbinden-{provider}", border=False):
+            key = st.text_input("Neuer API-Schlüssel" if connected(provider) else "API-Schlüssel", type="password", key=f"schluessel-{provider}-{st.session_state.get('verbindungen', 0)}")
+            sent = st.form_submit_button("Prüfen und ersetzen" if connected(provider) else "Prüfen und verbinden", use_container_width=True)
+        st.caption(f"[Schlüssel bei {chosen.name} anlegen]({chosen.page}). Er wird nur in der Datei .env auf diesem Rechner gespeichert. "
+                   "Die Nutzung rechnet der Anbieter mit dir ab.")
+        if sent:
+            try:
+                with st.spinner("Der Schlüssel wird geprüft …"):
+                    connect(provider, key)
+            except ValueError as e:
+                st.error(str(e))
+            else:
+                # Ein neuer Name leert das Feld, der Schlüssel bleibt nicht im Browser stehen.
+                st.session_state["verbindungen"] = st.session_state.get("verbindungen", 0) + 1
+                st.session_state["hinweis"] = f"{chosen.name} ist verbunden."
+                st.rerun()
+
+
 def text_field(label, name, **options):
     """Textfeld, dessen Inhalt auch erhalten bleibt, während eine andere Ansicht offen ist."""
     texts = st.session_state.setdefault("texts", {})
@@ -121,13 +161,14 @@ def text_field(label, name, **options):
 
 def merge_view(case):
     """Hinweg: Gesetz + Änderungsgesetz -> neue Fassung"""
-    model_name = model_box.selectbox("Sprachmodell", list(MODELS))
+    model_name = model_choice(model_box.selectbox, "Sprachmodell", next(iter(MODELS)))
     custom_model = model_box.text_input(
         "Anderes Modell (optional)",
         placeholder="groq/openai/gpt-oss-20b",
-        help="Format: anbieter/modell-id, Anbieter: deepinfra oder groq. Hat Vorrang vor der Auswahl oben.",
+        help=f"Format: anbieter/modell-id, Anbieter: {', '.join(PROVIDERS)}. Hat Vorrang vor der Auswahl oben.",
     )
     model_id = custom_model.strip() or MODELS[model_name]
+    connect_panel([provider_of(model_id)])
     if case == OWN:
         left, right = st.columns(2)
         with left:
@@ -170,7 +211,7 @@ def merge_view(case):
             run(slot, state, model_id)
             st.rerun()
         except Exception as e:
-            st.error(f"Lauf mit {model_id} abgebrochen: {e}")
+            st.error(f"Lauf mit {model_id} abgebrochen: {explain(e)}")
     result = st.session_state.get("result")
     # Ein Ergebnis bleibt stehen, bis sich eine Eingabe ändert.
     if result and result["source"] == source and not started:
@@ -296,8 +337,8 @@ def compare_view(case):
     with st.expander("Neuer Vergleich", expanded=not benchmark.saved()):
         methods = st.multiselect("Methoden", list(benchmark.METHODS), list(benchmark.METHODS))
         st.caption("  \n".join(f"**{name}:** {method.description}" for name, method in benchmark.METHODS.items()))
-        models = st.multiselect("Sprachmodelle", list(MODELS), [name for name in MODELS if MODELS[name].startswith("groq/")][:2])
-        custom = st.text_input("Weitere Modelle (optional)", placeholder="groq/openai/gpt-oss-20b, deepinfra/…", help="anbieter/modell-id, mehrere mit Komma getrennt")
+        models = model_choice(st.multiselect, "Sprachmodelle", [name for name in MODELS if connected(provider_of(MODELS[name]))][:2])
+        custom = st.text_input("Weitere Modelle (optional)", placeholder="anthropic/claude-opus-5-5, openai/…", help="anbieter/modell-id, mehrere mit Komma getrennt")
         groups = {f"{group} ({len(cases)})": [names[case] for case in cases] for group, cases in GROUPS.items()}
         if own := [name for name in data if name.endswith("(eigener Datensatz)")]:
             groups[f"Eigene Datensätze ({len(own)})"] = own
@@ -309,9 +350,14 @@ def compare_view(case):
             laws = st.multiselect("Diese Gesetze messen", list(data), laws)
         repeats = st.number_input("Läufe je Gesetz und Modell", 1, 5, 1, help="Modelle antworten nicht immer gleich. Mehrere Läufe zeigen, wie stark sie schwanken.")
         model_ids = list(dict.fromkeys([MODELS[name] for name in models] + [part.strip() for part in custom.split(",") if part.strip()]))
+        needed = list(dict.fromkeys(map(provider_of, model_ids))) if any(benchmark.METHODS[method].needs_model for method in methods) else []
+        connect_panel(needed)
+        missing = [PROVIDERS[provider].name for provider in needed if provider in PROVIDERS and not connected(provider)]
         asking = sum(benchmark.METHODS[method].needs_model for method in methods) * len(model_ids) * len(laws) * repeats
-        st.caption(f"{asking} Läufe mit Sprachmodell. Sie verbrauchen dein Kontingent beim Anbieter." if asking else "Ohne Sprachmodell.")
-        started = st.button("Vergleich starten", type="primary", disabled=not laws or not benchmark.variants(methods, model_ids))
+        st.caption(f"{asking} Läufe mit Sprachmodell. Sie verbrauchen dein Guthaben oder Kontingent beim Anbieter." if asking else "Ohne Sprachmodell.")
+        if missing:
+            st.warning(f"Noch nicht verbunden: {', '.join(missing)}. Das geht in der Seitenleiste unter „Anbieter verbinden“.")
+        started = st.button("Vergleich starten", type="primary", disabled=bool(missing) or not laws or not benchmark.variants(methods, model_ids))
     slot = st.empty()
     if started:
         with slot.container():

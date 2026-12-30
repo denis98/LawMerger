@@ -68,6 +68,7 @@ einem Lauf über alle 64 Gesetze 62, ohne unbemerkte Fehler. Diese Werte sind zu
 10. Die gespeicherte neue Fassung enthält Name, Gliederung und Paragraphen, aber weder Vorspann noch Inhaltsübersicht.
 
 11. Datensätze liegen unverschlüsselt in `datensaetze/`, ohne Benutzerkonten. Wer die App im Netzwerk erreicht, sieht und löscht sie.
+    Er kann auch die Schlüssel der Anbieter ersetzen (nicht lesen) und auf deine Kosten Läufe starten.
 12. Das Feld zum Hochladen ist auf Englisch beschriftet, das gibt Streamlit so vor.
 
 ## Methoden vergleichen
@@ -83,13 +84,17 @@ einem Lauf über alle 64 Gesetze 62, ohne unbemerkte Fehler. Diese Werte sind zu
 ## Modelle
 
 16. **Der DeepInfra-Token in der `.env` wird abgelehnt** (`invalid_api_key`). Die drei DeepInfra-Modelle sind deshalb mit dem
-    neuen Stand ungetestet.
+    neuen Stand ungetestet. Ein neuer lässt sich in der App unter „Anbieter verbinden“ eintragen.
 17. `max_tokens` ist für DeepInfra fest auf 100000 gesetzt. Modelle mit kleinerem Kontextfenster dürften das ablehnen.
+18. **Anthropic und OpenAI sind noch nicht mit einem echten Schlüssel gelaufen**, nur gegen einen nachgebauten Server in den Tests.
+    Messwerte für Claude und GPT fehlen deshalb in den Tabellen oben.
+19. Verweigert Claude oder GPT eine Antwort, bricht der Lauf ab. Ein Ausweichmodell ist absichtlich nicht eingestellt, sonst würde der Vergleich
+    unbemerkt ein anderes Modell messen.
 
 ## Aufräumen
 
-18. `.ipynb_checkpoints/`, `__pycache__/`, `data.pkl` und `inst.pkl` liegen im Repo. Die beiden Pickle-Dateien nutzt kein Code mehr.
-19. Das Notebook enthält noch den alten Stand der Logik, `graph.py` ist maßgeblich.
+20. `.ipynb_checkpoints/`, `__pycache__/`, `data.pkl` und `inst.pkl` liegen im Repo. Die beiden Pickle-Dateien nutzt kein Code mehr.
+21. Das Notebook enthält noch den alten Stand der Logik, `graph.py` ist maßgeblich.
 
 ## Behoben
 

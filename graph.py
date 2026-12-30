@@ -1,25 +1,19 @@
 
 
-from dotenv import load_dotenv
-import os
 import re
 from collections import Counter
 
 from langgraph.graph import END
 from langgraph.graph import StateGraph, START
 from langchain.output_parsers import OutputFixingParser, PydanticOutputParser
-from langchain_groq import ChatGroq
-from langchain_community.chat_models.deepinfra import ChatDeepInfra
 from langchain_core.messages import AIMessage
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables import ConfigurableField
 
 from lawtext import (
     ENUM, KEY, Unresolved, find, insert, is_unit, label_order, missing_sentences, numbering_ok, order, paragraph_key, quote, renumber, replace, scope,
     sentences, siblings, slot, split_heading, split_law, subsections, unused_quotes, without_page_headers, without_placeholder,
 )
-
-load_dotenv(override=True)
+from providers import llm
 
 from typing import TypedDict, Literal
 from pydantic import BaseModel, Field
@@ -53,43 +47,6 @@ class LawSection(BaseModel):
     title: str = Field(default="", description="Überschrift des Paragraphen")
     content: str = Field(description="Inhalt des Paragraphen")
     above: str = Field(default="", description="Gliederungsüberschrift davor, z.B. 'Abschnitt 2'")
-
-
-# Auswahl in der App: Anzeigename -> "anbieter/modell-id". Neues Modell = neue Zeile, das erste ist vorausgewählt.
-MODELS = {
-    "Qwen 3.8 27B (Groq)": "groq/qwen/qwen3.8-27b",
-    "Llama 4 Scout (DeepInfra)": "deepinfra/meta-llama/Llama-4-Scout-17B-16E-Instruct",
-    "Llama 3.3 70B (DeepInfra)": "deepinfra/meta-llama/Llama-3.3-70B-Instruct-Turbo",
-    "Gemma 3 27B (DeepInfra)": "deepinfra/google/gemma-3-27b-it",
-    "GPT-OSS 120B (Groq)": "groq/openai/gpt-oss-120b",
-    "GPT-OSS 20B (Groq)": "groq/openai/gpt-oss-20b",
-    "Qwen 3.6 27B (Groq)": "groq/qwen/qwen3.6-27b",
-}
-API_KEYS = {"deepinfra": "DEEPINFRA_API_TOKEN", "groq": "GROQ_API_KEY"}
-
-
-def model_config(model_id: str) -> dict:
-    """LangGraph-Config, mit der ein Lauf das Modell "anbieter/modell-id" benutzt."""
-    provider, _, model = model_id.strip().partition("/")
-    if provider not in API_KEYS or not model:
-        raise ValueError(f"'{model_id}' ist ungültig. Erwartet: anbieter/modell-id, Anbieter: {', '.join(API_KEYS)}")
-    if not os.environ.get(API_KEYS[provider]):
-        raise ValueError(f"Für {provider} fehlt {API_KEYS[provider]} in der .env")
-    return {"recursion_limit": 1000, "configurable": {"provider": provider, "model": model}}
-
-
-# Anbieter und Modell kommen pro Lauf aus der Config, damit parallele Sitzungen sich nicht beeinflussen.
-model_field = ConfigurableField(id="model")
-llm = ChatDeepInfra(
-    model_name="meta-llama/Llama-4-Scout-17B-16E-Instruct", max_tokens=100000, temperature=0
-).configurable_fields(model_name=model_field).configurable_alternatives(
-    ConfigurableField(id="provider"),
-    default_key="deepinfra",
-    # shortcut: 16384 ist das Ausgabelimit der Qwen-Modelle bei Groq, höher setzen, falls lange Gesetze abgeschnitten werden.
-    groq=lambda: ChatGroq(
-        model_name="openai/gpt-oss-120b", max_tokens=16384, temperature=0
-    ).configurable_fields(model_name=model_field),
-)
 
 
 def complete(message: AIMessage) -> AIMessage:

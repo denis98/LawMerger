@@ -9,7 +9,8 @@ Please install the packages from requirements.txt before running the application
 
 
 You can start the application with `streamlit run app.py`.
-Provide the key of the provider you want to use via .env: `DEEPINFRA_API_TOKEN` and/or `GROQ_API_KEY`.
+Connect a provider in the sidebar under "Anbieter verbinden". The app checks the key and stores it in `.env`.
+Or put it there yourself: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY` and/or `DEEPINFRA_API_TOKEN`.
 
 ## What it does
 
@@ -51,7 +52,7 @@ entry to `METHODS` in benchmark.py. From the shell: `python benchmark.py [provid
 ## Switching the language model
 
 Pick a model in the sidebar, or type any other one as `provider/model-id` (e.g. `groq/openai/gpt-oss-20b`).
-Providers are `deepinfra` and `groq`. To add a model to the list permanently, add a line to `MODELS` in graph.py.
+Providers are `anthropic`, `openai`, `groq` and `deepinfra`. To add a model to the list permanently, add a line to `MODELS` in providers.py.
 
 ## Demo cases
 
