@@ -15,6 +15,8 @@ zeigt, was die Methoden bei fremden Texten leisten.
 | Modell liest, Code ändert | GPT-OSS 20B | 33 von 54 (5 abgebrochen) | 77,5 % | 2 |
 | Modell schreibt | GPT-OSS 20B | 30 von 54 (8 abgebrochen) | 73,5 % | 16 |
 
+Die Spalte „Unbemerkt falsch“ stammt in allen Tabellen aus der Zeit vor der Gegenprobe (Punkt 1).
+
 Danach wurden die gefundenen Codefehler behoben (Punkt 13). Mit dem jetzigen Code schaffen die Regeln 26 von 27, „Modell liest“ mit Qwen in
 einem Lauf über alle 64 Gesetze 62, ohne unbemerkte Fehler. Diese Werte sind zu gut, weil der Code die Gesetze jetzt kennt.
 
@@ -45,8 +47,11 @@ einem Lauf über alle 64 Gesetze 62, ohne unbemerkte Fehler. Diese Werte sind zu
 ## Verfälscht das Ergebnis
 
 1. **Das Modell kann beim Lesen des Änderungsgesetzes etwas übersehen oder falsch zuordnen.** Geprüft wird: jedes Zitat ist verwendet, neuer
-   Text steht wörtlich im Änderungsgesetz, bei „jeweils“ sind alle Sätze genannt, Absätze sind fortlaufend nummeriert. Nicht erkannt
-   wird zum Beispiel ein ausgelassenes „Satz 3 wird aufgehoben“, weil es kein Zitat enthält.
+   Text steht wörtlich im Änderungsgesetz, bei „jeweils“ sind alle Sätze genannt, Absätze sind fortlaufend nummeriert. Dazu lesen die Regeln
+   das Änderungsgesetz als Gegenprobe ein zweites Mal, Abweichungen erscheinen als Hinweis. Unentdeckt bleibt ein Fehler in Paragraphen, in
+   denen die Regeln selbst etwas nicht verstehen (die App nennt sie), oder wenn beide denselben Fehler machen.
+   Wirkung bei fremden Texten (Regeln auf dem damaligen Stand, alle drei Modelle): In der zweiten Auslosung meldet die Gegenprobe alle 8 bisher
+   unbemerkt falschen Läufe und schlägt bei 6 von 124 richtigen falsch an, in der ersten sind es 8 von 14 und 4 von 112.
 2. **Ergebnisse schwanken bei GPT-OSS** trotz Temperatur 0. Qwen war stabil.
 3. **Nummern in mehreren Aufzählungen.** „Nummer 1“ findet jetzt der Code, außer ein Absatz hat zwei Aufzählungen und der Satz ist nicht
    genannt. Dann sucht weiterhin das Modell.

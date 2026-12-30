@@ -1,9 +1,10 @@
 """Liest ein Änderungsgesetz nach festen Regeln, ohne Sprachmodell. Was keiner üblichen Formulierung folgt, wird gemeldet, nicht geraten."""
 import re
+from difflib import SequenceMatcher
 
-from draft import EDITS, no_model
+from draft import EDITS, flat, no_model
 from graph import Instruction, parse_original_law, process
-from lawtext import ENUM, PART, QUOTE, without_page_headers
+from lawtext import ENUM, PART, QUOTE, order, paragraph_key, without_page_headers
 from tree import commands
 
 # „Nummer 5 Satz 1“ ist ein Satz in der Nummer, „Satz 1 Nummer 5“ eine Nummer im Satz.
@@ -122,9 +123,10 @@ class Reader:
         hidden = re.sub(rf"({UNIT}\s*{LABEL}) (?:des|der) [A-ZÄÖÜ\[](?:[^«:]|«\d+»(?=[^«:]*? vom \d))*?(?= {VERB}\b)", r"\1", hidden)
         try:
             return self.command(hidden, context)
-        except Unknown:
+        except (Unknown, ValueError):  # ValueError: Eine Stelle ist nicht eindeutig (place, = ...).
             del self.instructions[before:]
-            self.unknown.append(" ".join(text.split()))
+            where = f"§ {context['§']}, " if "§" in context else ""
+            self.unknown.append(f"{where}keine Regel passt: {' '.join(text.split())[:200]}")
             return context
 
     def command(self, text, context):
@@ -341,7 +343,7 @@ class Reader:
 
 
 def read(amendments):
-    """(Befehle, nicht verstandene Textstellen)"""
+    """(Befehle, Meldungen zu nicht verstandenen Textstellen)"""
     reader = Reader()
     for part in re.split(r"^(?=[ \t]*Artikel[ \t]+(?:\d+[a-z]?|\[Nummer\])[ \t]*$)", amendments, flags=re.M):
         lines = part.strip().splitlines()
@@ -358,8 +360,58 @@ def merge(state):
     amendments = without_page_headers(state["amendments"])
     instructions, unknown = read(amendments)
     state = parse_original_law(state) | {"amendments": amendments, "instructions": instructions,
-                                         "problems": [f"Nicht eingearbeitet, keine Regel passt: {text[:200]}" for text in unknown]}
+                                         "problems": [f"Nicht eingearbeitet, {text}" for text in unknown]}
     while state["instructions"]:
         state |= process(state, lambda content, inst: EDITS[inst.operation](content, inst, no_model))
     # „Vor dem Wort X wird Y eingefügt“ wird zu „X durch Y X ersetzt“, das steht so nicht im Änderungsgesetz.
     return state | {"problems": [p for p in state["problems"] if "nicht wörtlich im Änderungsgesetz" not in p]}
+
+
+def wording(section):
+    return flat(f"{section.title}\n{section.content}") if section else ""
+
+
+def second_opinion(original, amendments, sections):
+    """Gegenprobe zu einem Ergebnis: ([(Ergebnis, Regeln)] der abweichenden Paragraphen, None wo einer fehlt; [nicht prüfbare Stellen])"""
+    own = merge({"original": original, "amendments": amendments})
+    # Wo die Regeln selbst unsicher sind, sagen sie nichts. Ihre Meldungen nennen den Paragraphen, Zitate zählen dabei nicht.
+    named = [re.findall(r"§\s*(\d+[a-z]?)", re.sub(QUOTE, "", problem)) for problem in own["problems"]]
+    unsure = {key for keys in named for key in keys}
+    old, got, rule = ({paragraph_key(s.identifier): s for s in part}
+                      for part in (parse_original_law({"original": original})["sections"], sections, own["sections"]))
+    # Ohne Paragraph in der Meldung kann der unverstandene Befehl überall hingehören, dann zählt nur, was die Regeln selbst ändern.
+    vague = not all(named)
+    keys = [key for key in sorted({**got, **rule}, key=order)
+            if key not in unsure and wording(got.get(key)) != wording(rule.get(key)) and (not vague or wording(old.get(key)) != wording(rule.get(key)))]
+    return [(got.get(key), rule.get(key)) for key in keys], \
+        [f"§ {key}" for key in sorted(unsure, key=order)] + ["Befehle ohne erkennbaren Paragraphen"] * vague
+
+
+def excerpts(a, b):
+    """Die erste Stelle, an der sich zwei Texte unterscheiden, mit ein paar Wörtern davor und danach"""
+    a, b = a.split(), b.split()
+    _, i, j, k, l = next(code for code in SequenceMatcher(None, a, b, autojunk=False).get_opcodes() if code[0] != "equal")
+
+    def cut(words, start, end):
+        changed = words[start:end] if end - start <= 16 else [*words[start:start + 8], "[…]", *words[end - 8:end]]
+        return " ".join(["…"] * (start > 5) + words[max(start - 5, 0):start] + changed + words[end:end + 5] + ["…"] * (end + 5 < len(words)))
+
+    return cut(a, i, j), cut(b, k, l)
+
+
+def objections(original, amendments, sections):
+    """Die Abweichungen der Gegenprobe als Hinweise"""
+    old = {paragraph_key(s.identifier): s for s in parse_original_law({"original": original})["sections"]}
+    hints = []
+    for got, rule in second_opinion(original, amendments, sections)[0]:
+        name = (got or rule).identifier
+        if not got or not rule:
+            hints.append(f"Bitte prüfen, {name}: Den Paragraphen gibt es {'nur im Ergebnis, nicht' if got else 'nicht im Ergebnis, aber'} in der Gegenprobe mit festen Regeln.")
+            continue
+        before = wording(old.get(paragraph_key(name)))
+        reason = "Hier wurde nichts geändert, nach festen Regeln steht dazu aber ein Befehl im Änderungsgesetz." if wording(got) == before else \
+            "Hier wurde etwas geändert, feste Regeln finden dazu aber keinen Befehl." if wording(rule) == before else \
+            "Die Gegenprobe mit festen Regeln kommt zu einem anderen Wortlaut."
+        mine, other = excerpts(wording(got), wording(rule))
+        hints.append(f"Bitte prüfen, {name}: {reason} Im Ergebnis steht: „{mine}“. Nach den Regeln: „{other}“.")
+    return hints
