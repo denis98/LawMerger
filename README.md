@@ -9,17 +9,86 @@ Please install the packages from requirements.txt before running the application
 
 
 You can start the application with `streamlit run app.py`.
-Please make sure to provide a `DEEPINFRA_API_TOKEN` via .env
+Provide the key of the provider you want to use via .env: `DEEPINFRA_API_TOKEN` and/or `GROQ_API_KEY`.
+
+## What it does
+
+Choose the task in the sidebar, then a demo law or "Eigener Text" to paste your own:
+
+- **Änderungsgesetz einarbeiten**: law + amendment → new version. If you paste an act that amends several laws, you pick the article.
+- **Änderungsgesetz erstellen**: edit the law, get the amending commands ("In § 2 Satz 1 wird das Wort … ersetzt"). This needs no
+  language model and no API key. Every draft is checked by applying it to the old version again, which has to give exactly the new version.
+- **Methoden vergleichen**: measure how correctly methods and language models apply an amendment (see below).
+
+The first two tasks show the old law as a tree (section, paragraph, sentence, number, letter) with badges on every changed node. They also show
+both versions side by side, as marked-up text, or the new version alone. The amendment has its own tree (article, number, letter, new wording)
+with a badge for the kind of each command.
+
+## Datasets
+
+"Als Datensatz sichern" keeps law, amendment and new version in the list or exports them as a ZIP. "Datensätze verwalten" in the sidebar
+imports such a ZIP, exports all your own datasets at once and deletes single ones. A ZIP holds one folder per dataset with `law.txt`
+and optionally `changes.txt` and `expected.txt`, the same layout as `demo/`. Your own datasets are stored in `datensaetze/`, which git ignores.
+
+## Comparing methods and models
+
+"Methoden vergleichen" runs every combination of method, model and law and compares the result with the known new version (`expected.txt`).
+
+| Method | Who reads the amendment | Who changes the text |
+| --- | --- | --- |
+| Regeln (rules.py) | code | code |
+| Modell liest (graph.py) | model | code, asks the model only if a place is ambiguous |
+| Modell schreibt | model | model |
+
+- **Richtig**: share of the required text changes that were made exactly as in the official version. Doing nothing scores 0 %.
+- **Fehlerfrei**: laws that match the official version word for word.
+- **Unbemerkt falsch**: runs with errors but without any warning.
+- A run in which the model itself fails (e.g. it hits its output limit) counts as wrong. Outages of the provider do not count.
+
+Results are kept in `vergleiche/` (git ignores it). Your own datasets take part if they contain all three texts. To add a method, add an
+entry to `METHODS` in benchmark.py. From the shell: `python benchmark.py [provider/model-id ...] [case ...]` (this calls the API).
+
+## Switching the language model
+
+Pick a model in the sidebar, or type any other one as `provider/model-id` (e.g. `groq/openai/gpt-oss-20b`).
+Providers are `deepinfra` and `groq`. To add a model to the list permanently, add a line to `MODELS` in graph.py.
+
+## Demo cases
+
+Each folder in `demo/` is one case: `law.txt` (old version), `changes.txt` (amendment) and `expected.txt` (official result).
+Add a folder with these three files and it shows up in the app.
+
+| Case | What it covers |
+| --- | --- |
+| nachweisg | large case, more than 20 changes in four sections |
+| nachweisg-kurz | a single replacement |
+| hag | two replacements in one sentence |
+| arbzg | whole subsection rewritten |
+| akkstelleg | replacement, then a new sentence in between |
+| muschg | sentence appended, words inserted |
+| schvg | words replaced, inserted and deleted, two sections |
+| wpo | words deleted, sentence repealed |
+| jarbschg | new section (§ 1a), two sections rewritten, heading changed |
+
+The amendments are from the Viertes Bürokratieentlastungsgesetz (BGBl. 2024 I Nr. 323), the expected results from
+gesetze-im-internet.de, the old versions from github.com/bundestag/gesetze. Most laws are excerpts, and so is the amendment in `wpo`.
+
+In `nachweisg`, four words of the official text follow the spelling of the old version, because the two sources differ there.
+`python -m unittest` runs the tests without API calls.
+
+## Workflow
 
 
 The workflow looks like this:
 ![LangGraph-Workflow](graph.png)
 
-First in load_instructions, the amendment is loaded.
-We have provided changes.txt for our presentation case.
-When instructions are found, the initial version of the law is loaded.
-It can be found in nachweisg.txt.
-Then each found instruction is processed. Based on the operation the router calls the specialized node for the task.
+In load_instructions the model turns the amendment into a list of single instructions.
+load_original splits the law into its sections. This and every edit of the law text is done by plain code (lawtext.py).
+Then each instruction is routed to the node for its operation (change, drop, insert).
 
-Inside the operation-nodes, the matching section is picked and together with the specific instruction a prompt is called.
-From invokation of the prompt, we get a new Section-object to replace the original section with.
+A node finds the place by subsection, sentence and wording. Only if that is not unique, the model is asked to quote the passage,
+and the quote has to occur exactly once in the law. So the model never writes law text itself:
+everything outside the changed passage stays as it was. What cannot be placed is left alone and listed as a warning.
+
+The way back (draft.py) compares both versions by subsection, sentence, number and word, and writes one command per difference.
+If a command does not lead exactly to the new version, or too much of a passage changed, the whole passage is rewritten instead.
