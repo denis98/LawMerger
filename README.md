@@ -21,6 +21,9 @@ Choose the task in the sidebar, then a demo law or "Eigener Text" to paste your 
   language model and no API key. Every draft is checked by applying it to the old version again, which has to give exactly the new version.
 - **Methoden vergleichen**: measure how correctly methods and language models apply an amendment (see below).
 
+After a model has applied an amendment, the rules in rules.py read it a second time without a model. Sections where they get a different text
+are reported as a hint and can be compared. The text itself is never changed by this check, and sections the rules cannot read are named.
+
 The first two tasks show the old law as a tree (section, paragraph, sentence, number, letter) with badges on every changed node. They also show
 both versions side by side, as marked-up text, or the new version alone. The amendment has its own tree (article, number, letter, new wording)
 with a badge for the kind of each command.
@@ -38,7 +41,7 @@ and optionally `changes.txt` and `expected.txt`, the same layout as `demo/`. You
 | Method | Who reads the amendment | Who changes the text |
 | --- | --- | --- |
 | Regeln (rules.py) | code | code |
-| Modell liest (graph.py) | model | code, asks the model only if a place is ambiguous |
+| Modell liest (graph.py) | model, the rules only add hints | code, asks the model only if a place is ambiguous |
 | Modell schreibt | model | model |
 
 - **Richtig**: share of the required text changes that were made exactly as in the official version. Doing nothing scores 0 %.

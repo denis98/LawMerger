@@ -139,7 +139,8 @@ def load_amendments(state: AmendmentParserState) -> AmendmentParserState:
                 for q in unused_quotes(amendments, used)]
     problems += [f"Bitte prüfen, nicht alle Sätze übernommen: {command}"
                  for command in missing_sentences(amendments, [(i.selector, i.oldvalue) for i in instructions])]
-    return {**state, "amendments": amendments, "instructions": instructions, "problems": problems}
+    state = {**state, "amendments": amendments, "instructions": instructions, "problems": problems}
+    return state if instructions else cross_check(parse_original_law(state))
 
 
 def parse_original_law(state: AmendmentParserState) -> AmendmentParserState:
@@ -466,8 +467,19 @@ def empty(state: AmendmentParserState) -> Literal["Empty", "Not Empty"]:
         return "Empty"
     return "Not Empty"
 
+def cross_check(state: AmendmentParserState) -> AmendmentParserState:
+    """Die Regeln lesen dasselbe Änderungsgesetz ohne Sprachmodell. Was sie anders ändern, wird zum Hinweis, der Text bleibt."""
+    import rules  # rules.py baut auf diesem Modul auf
+
+    try:
+        hints = rules.objections(state["original"], state["amendments"], state["sections"])
+    except Exception as e:
+        # Der Lauf mit dem Sprachmodell ist bezahlt und fertig, die Gegenprobe darf ihn nicht verwerfen.
+        hints = [f"Die Gegenprobe mit festen Regeln ist ausgefallen ({type(e).__name__}: {e})."]
+    return {**state, "problems": state["problems"] + hints}
+
 def instruction_end(state: AmendmentParserState) -> AmendmentParserState:
-    return {**state}
+    return state if state["instructions"] else cross_check(state)
 
 def init(state: AmendmentParserState) -> AmendmentParserState:
     return {**state}

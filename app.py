@@ -11,6 +11,7 @@ from draft import draft, law_name, sections_of
 from graph import OPERATIONS, app
 from lawtext import join_law, paragraph_key, split_articles
 from providers import MODELS, PROVIDERS, connect, connected, explain, model_config, provider_of
+from rules import second_opinion
 from view import CLEAN, CSS, INLINE, SYNOPSIS, markup, render
 
 OWN = "Eigener Text"
@@ -239,12 +240,35 @@ def run(slot, state, model_id):
     st.session_state["result"] = result | {"done": True}
 
 
+def cross_check_box(result):
+    """Womit die Regeln nicht einverstanden sind, im Wortlaut, und was sie nicht prüfen konnten"""
+    law, amendments, _ = result["source"]
+    try:
+        differences, unchecked = second_opinion(law, amendments, result["sections"])
+    except Exception:
+        return  # Den Ausfall meldet schon der Lauf.
+    if differences:
+        with st.expander(f"Gegenprobe ansehen ({len(differences)} {'Abweichung' if len(differences) == 1 else 'Abweichungen'})"):
+            st.caption("Feste Regeln haben das Änderungsgesetz ein zweites Mal gelesen, ohne Sprachmodell. Auch sie können falsch liegen, "
+                       "maßgeblich ist das Änderungsgesetz. Rot steht nur in der Gegenprobe, Grün nur im Ergebnis.")
+            body, _ = render(*([s for s in side if s] for side in ([rule for _, rule in differences], [got for got, _ in differences])), INLINE)
+            st.html(body)
+    if unchecked:
+        st.caption(f"Die Gegenprobe mit festen Regeln konnte nicht alles prüfen: {', '.join(unchecked)}.")
+    elif not differences:
+        st.caption("Die Gegenprobe mit festen Regeln kommt zum selben Ergebnis.")
+
+
 def show_result(slot, result):
     """Zwischenstand (ohne Bedienelemente) oder fertiges Ergebnis"""
     instructions, done = result["instructions"], result["done"]
     with slot.container():
         if not instructions:
             st.warning("Im Änderungsgesetz wurde keine Änderung gefunden. Der Gesetzestext bleibt, wie er ist.")
+            for problem in result["problems"]:
+                st.warning(problem)
+            if done:
+                cross_check_box(result)
             return
         failed = sum(problem.startswith("Nicht eingearbeitet") for problem in result["problems"])
         total = f"{len(instructions)} {'Änderung' if len(instructions) == 1 else 'Änderungen'}"
@@ -259,6 +283,7 @@ def show_result(slot, result):
         if not done:
             st.html(tree.render(result["old"], result["sections"]))
             return
+        cross_check_box(result)
         law_tab, command_tab = st.tabs(["Gesetzestext", f"Änderungsbefehle ({len(instructions)})"])
         with law_tab:
             compare(result["old"], result["sections"], result["problems"])

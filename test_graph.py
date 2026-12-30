@@ -51,7 +51,8 @@ def fake_run(instructions, locations=(), model_id="groq/x", finish="stop", amend
     calls = []
     answers = [json.dumps({"instructions": instructions})] + [json.dumps(l) for l in locations]
     if amendments is None:
-        amendments = " ".join(f"„{i.get(k)}“" for i in instructions for k in ("oldvalue", "newvalue", "title") if i.get(k))
+        # Der Anfang folgt keiner Regel, damit die Gegenprobe zu diesen erfundenen Texten schweigt.
+        amendments = "Testbefehle: " + " ".join(f"„{i.get(k)}“" for i in instructions for k in ("oldvalue", "newvalue", "title") if i.get(k))
 
     def generate(self, messages, *args, **kwargs):
         calls.append((type(self).__name__, self.model_name))
@@ -324,6 +325,48 @@ class ProviderTest(unittest.TestCase):
     def test_missing_package_is_explained(self):
         with patch.dict("sys.modules", {"anthropic": None}):
             self.assertIn("pip install", self.attempt("anthropic/claude-opus-5-6")["error"])
+
+
+class SecondOpinionTest(unittest.TestCase):
+    AMENDMENT = "§ 1 wird wie folgt geändert:\n1. In Absatz 1 Satz 1 wird das Wort „Alt“ durch das Wort „Neu“ ersetzt.\n2. Absatz 1 Satz 2 wird aufgehoben."
+    CHANGE = instruction("change", selector="Absatz 1 Satz 1", oldvalue="Alt", newvalue="Neu")
+    DROP = instruction("drop", selector="Absatz 1 Satz 2")
+
+    def problems(self, *instructions, amendments=AMENDMENT):
+        return fake_run(list(instructions), amendments=amendments)[0]["problems"]
+
+    def test_agreement_is_silent(self):
+        self.assertEqual(self.problems(self.CHANGE, self.DROP), [])
+
+    def test_missed_command_without_a_quote(self):
+        problem, = self.problems(self.CHANGE)
+        self.assertRegex(problem, "^Bitte prüfen, § 1: .*anderen Wortlaut.*Am 16. Dezember.*Nach den Regeln")
+
+    def test_untouched_section(self):
+        text = self.AMENDMENT + "\n§ 2 wird aufgehoben."
+        problem, = self.problems(self.CHANGE, self.DROP, amendments=text.replace("§ 1 wird", "1. § 1 wird").replace("\n1. In", "\na) In").replace("\n2. Abs", "\nb) Abs").replace("\n§ 2", "\n2. § 2"))
+        self.assertRegex(problem, "^Bitte prüfen, § 2: Hier wurde nichts geändert")
+
+    def test_invented_command(self):
+        problem, = self.problems(self.CHANGE, self.DROP, instruction("drop", "§ 2"))
+        self.assertRegex(problem, "^Bitte prüfen, § 2: Hier wurde etwas geändert")
+
+    def test_no_command_read_at_all(self):
+        result, _ = fake_run([], amendments="§ 1 Absatz 1 Satz 2 wird aufgehoben.")
+        self.assertEqual([s.content for s in result["sections"]], [*ORIGINAL.values()])
+        self.assertRegex(result["problems"][0], "^Bitte prüfen, § 1: Hier wurde nichts geändert")
+
+    def test_silent_where_the_rules_are_unsure(self):
+        text = "§ 1 wird wie folgt geändert:\n1. Absatz 1 Satz 2 wird aufgehoben.\n2. Absatz 2 wird sinngemäß angepasst."
+        self.assertEqual(self.problems(instruction("drop", "§ 1", "Absatz 2 Satz 1"), amendments=text), [])
+        sections = graph.parse_original_law({"original": LAW})["sections"]
+        self.assertEqual(rules.second_opinion(LAW, text, sections), ([], ["§ 1"]))
+
+    def test_failure_keeps_the_result(self):
+        with patch.object(rules, "merge", side_effect=KeyError("x")):
+            result, _ = fake_run([self.CHANGE], amendments=self.AMENDMENT)
+        self.assertIn("Neu ist", result["sections"][0].content)
+        self.assertIn("ausgefallen", result["problems"][0])
 
 
 class LawTextTest(unittest.TestCase):
