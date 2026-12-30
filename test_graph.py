@@ -79,7 +79,7 @@ class GraphTest(unittest.TestCase):
     def test_model_is_used_for_every_call(self):
         for model_id, cls in (("groq/openai/x", "ChatGroq"), ("deepinfra/meta/y", "ChatDeepInfra")):
             where = {"passages": ["Rot und rot:"]}
-            _, calls = fake_run([instruction("change", selector="Absatz 1 Satzteil vor Nummer 1", newvalue="Neu:")], [where], model_id)
+            _, calls = fake_run([instruction("change", selector="Absatz 1 Einleitung", newvalue="Neu:")], [where], model_id)
             self.assertEqual(calls, [(cls, model_id.partition("/")[2])] * 2)
 
     def test_change(self):
@@ -109,6 +109,40 @@ class GraphTest(unittest.TestCase):
         self.check({"1a": "Ganz neu."}, instruction("insert", "§ 1", "nach § 1", newvalue="§ 1a\nEins a\nGanz neu."))
         self.check({"1": one.replace("gut.", "gut. Neu.")}, instruction("insert", selector="nach Absatz 1 Satz 1", oldvalue="Satz 1", newvalue="Neu."))
         self.check({"1": one.replace("Abs. 2 Satz 1.", "Abs. 2 Satz 1 und 3.")}, instruction("insert", selector="Absatz 1 Satz 2", oldvalue="Satz 1", newvalue="und 3"))
+
+    def test_new_subsections_as_separate_commands(self):
+        """Modelle machen aus „die folgenden Absätze 2 und 3“ zwei Befehle."""
+        self.check({"1": f"{ABSATZ_1}\n(2) N.\n(3) M.\n(4) Zweiter Absatz."},
+                   instruction("insert", selector="Absatz 2", newvalue="(2) N."), instruction("insert", selector="Absatz 3", newvalue="(3) M."),
+                   instruction("change", selector="Absatz 2", oldvalue="(2)", newvalue="(4)"))
+
+    def test_several_sentences_are_restated_once(self):
+        self.check({"1": ABSATZ_1.replace("Alt ist gut. Am 16. Dezember gilt Abs. 2 Satz 1.", "Neu.") + "\n(2) Zweiter Absatz."},
+                   instruction("change", selector="Absatz 1 Satz 1 und 2", newvalue="Neu."))
+
+    def test_several_units_joined_by_und(self):
+        """Das „d“ in „und“ ist kein Buchstabe d."""
+        self.check({"1": ORIGINAL["1"].replace("1. Apfel,\n2. Birne.", "1. Kiwi,\n2. Nuss.")},
+                   instruction("change", selector="Absatz 1 Nummern 1 und 2", newvalue="1. Kiwi,\n2. Nuss."))
+
+    def test_numbers_missing_from_the_place(self):
+        """Nennt das Modell nur den Absatz, der neue Text aber Nummer 1, ginge sonst die Einleitung verloren."""
+        result, _ = fake_run([instruction("change", selector="Absatz 1", newvalue="1. Neu.")], amendments="Absatz 1 Nummer 1 wird ersetzt: „1. Neu.“")
+        self.assertEqual((result["sections"][0].content, len(result["problems"])), (ORIGINAL["1"], 1))
+
+    def test_place_reported_as_words(self):
+        """„Nummer 1 wird gestrichen“: Manche Modelle nennen die Nummer als Wörter statt als Stelle."""
+        for one, two, new in (("Nummer 1", "Nummer 2", "Nummer 1"), ("Nummer 1", "(2)", "(1)")):
+            result, _ = fake_run([instruction("drop", selector="Absatz 1", oldvalue=one),
+                                  instruction("change", selector="Absatz 1 Nummer 2", oldvalue=two, newvalue=new)],
+                                 amendments="Nummer 1 wird gestrichen. Nummer 2 wird zu Nummer 1.")
+            self.assertIn("rot:\n1. Birne.\nDer Rest", result["sections"][0].content)
+            self.assertEqual(result["problems"], [])
+        # „1“ kann der Absatz oder die Nummer sein. Lieber melden als den ganzen Absatz streichen.
+        result, _ = fake_run([instruction("drop", selector="Absatz 1", oldvalue="1")], amendments="Nummer 1 wird gestrichen.")
+        self.assertEqual((result["sections"][0].content, len(result["problems"])), (ORIGINAL["1"], 1))
+        # In Anführungszeichen und im Text vorhanden: dann sind es Wörter.
+        self.check({"1": ORIGINAL["1"].replace("Satz 1", "Satz 3")}, instruction("change", selector="Absatz 1", oldvalue="Satz 1", newvalue="Satz 3"))
 
     def test_renumber_after_insert(self):
         self.check(
@@ -310,7 +344,7 @@ class DraftTest(unittest.TestCase):
         for case in demo.CASES:
             old = demo.load(case)["original"]
             new = {lawtext.paragraph_key(i): f"{i}\t{t}\n{c}" for i, t, c, _ in lawtext.split_law(old)}
-            new |= {lawtext.paragraph_key(i): f"{i}\t{text.strip()}" for i, text in demo.expected(case).items()}
+            new |= {lawtext.paragraph_key(i): f"{i}\t{text.rstrip()}" for i, text in demo.expected(case).items()}
             result = draft.draft(old, "\n\n".join(new[key] for key in sorted(new, key=lawtext.order)), draft.law_name(old))
             self.assertTrue(result.text, case)
             self.assertEqual(result.failed, [], case)
@@ -355,7 +389,7 @@ class TreeTest(unittest.TestCase):
             sections = draft.sections_of(demo.load(case)["original"])
             text = re.sub(r"<[^>]+>", " ", tree.render(sections, sections, tree.ALL))
             for section in sections:
-                for word in section.content.split()[-3:]:
+                for word in re.sub(r"^(\d+[a-z]*\.|\(\d+[a-z]*\)) ", "", section.content.rsplit("\n", 1)[-1]).split()[-3:]:
                     self.assertIn(html.escape(word), text, case)
 
 
@@ -583,12 +617,73 @@ class BenchmarkTest(unittest.TestCase):
             graph.change("(1) Alt.\n(2) Bleibt.", inst)
 
     def test_rules_on_the_demo_laws(self):
-        for case in demo.CASES:
+        for case in demo.KNOWN:
             data = datasets.read(demo.DEMO / case)
             result = rules.merge(demo.load(case))
             # In nachweisg fehlen dem alten Text die Nummern, das müssen die Regeln melden.
             self.assertEqual(benchmark.score(data, result["sections"]).perfect, not result["problems"], case)
             self.assertEqual(bool(result["problems"]), case == "nachweisg", case)
+
+    def test_repealed_places_may_keep_a_placeholder(self):
+        words = lambda title, content: benchmark.words(graph.LawSection(law="", identifier="§ 1", title=title, content=content), False)
+        self.assertEqual(words("Titel", "1. a,\n2. (weggefallen)\n3. b."), words("Titel", "1. a,\n3. b."))
+        self.assertEqual(words("Titel", "(weggefallen)"), words("(weggefallen)", ""))
+        self.assertNotEqual(words("Titel", "1. a,\n2. alt"), words("Titel", "1. a,"))
+
+    def merged(self, law, *commands, problems=0):
+        """Regeln auf ein kleines Gesetz angewendet: {Paragraph: (Überschrift, Text)}"""
+        text = "Artikel 1\nÄnderung des Testgesetzes\nDas Testgesetz vom 1. Januar 2000 (BGBl. I S. 1) wird wie folgt geändert:\n" + "\n".join(commands)
+        result = rules.merge({"original": "Testgesetz\n\n" + law, "amendments": text})
+        self.assertEqual(len(result["problems"]), problems, result["problems"])
+        return {s.identifier: (s.title, s.content) for s in result["sections"]}
+
+    def test_new_official_wording(self):
+        """Seit 2025: „wird zu“, „wird durch den folgenden ... ersetzt“, „in der Angabe vor“"""
+        law = "§ 1\tEins\n(1) A 5 gilt 5:\n1. x;\n2. y. Und z.\n3. w.\n(2) B.\n(3) C.\n\n§ 2\tZwei\nWeg.\n\n§ 3\tDrei\nBleibt."
+        self.assertEqual(self.merged(law, "1. § 1 wird wie folgt geändert:",
+            "a) In Absatz 1 in der Angabe vor Nummer 1 wird die Angabe „gilt“ durch die Angabe „galt“ ersetzt.",
+            "b) Nach Absatz 1 Nummer 2 Satz 1 wird der folgende Satz eingefügt:\n„Neu.“",
+            "c) Die Absätze 2 und 3 werden durch den folgenden Absatz 2 ersetzt:\n„(2) Das „neue“ D.“",
+            "2. § 2 wird gestrichen.", "3. § 3 wird zu § 2.", "4. In der Überschrift zu § 1 wird die Angabe „Eins“ durch die Angabe „Erstens“ ersetzt."),
+            {"§ 1": ("Erstens", "(1) A 5 galt 5:\n1. x;\n2. y. Neu. Und z.\n3. w.\n(2) Das „neue“ D."), "§ 2": ("Drei", "Bleibt.")})
+
+    def test_several_sections_in_one_command(self):
+        law = "§ 1\tEins\n(1) A alt.\n(2) B alt.\n\n§ 2\tZwei\n(1) C. D alt.\n(2) E alt.\n\n§ 3\tDrei\nF alt."
+        self.assertEqual(self.merged(law, "In § 1 Absatz 2, § 2 Absatz 1 Satz 2 und § 3 wird jeweils die Angabe „alt“ gestrichen."),
+            {"§ 1": ("Eins", "(1) A alt.\n(2) B."), "§ 2": ("Zwei", "(1) C. D.\n(2) E alt."), "§ 3": ("Drei", "F.")})
+
+    def test_last_item_goes_on_after_its_letters(self):
+        law = "§ 1\tEins\nStelle ist\n1. wer\na) x oder\nb) y\nals Amt tut,\n2. wer\na) x oder\nb) y\nals Person tut.\nSatz 1 gilt."
+        self.assertEqual(self.merged(law, "§ 1 Satz 1 Nummer 1 und 2 wird durch die folgenden Nummern 1 und 2 ersetzt:\n„1. ein Amt,\n2. eine Person.“"),
+            {"§ 1": ("Eins", "Stelle ist\n1. ein Amt,\n2. eine Person.\nSatz 1 gilt.")})
+        # Ohne solches Vorbild gehört der Text hinter den Buchstaben zum Satz.
+        law = "§ 1\tEins\nEs gilt, wenn\n1. A,\n2. B oder\na) x\nb) y\nvorliegt."
+        self.assertEqual(self.merged(law, "§ 1 Nummer 2 wird durch die folgende Nummer 2 ersetzt:\n„2. C“"), {"§ 1": ("Eins", "Es gilt, wenn\n1. A,\n2. C\nvorliegt.")})
+
+    def test_inserted_units_before_renumbering(self):
+        law = "§ 1\tEins\n(1) A.\n(2) B:\n1. x,\n1a. y,\n1b. z.\n(3) C.\n\n§ 2\tZwei\nAlt."
+        self.assertEqual(self.merged(law, "1. § 1 wird wie folgt geändert:", "a) Absatz 2 wird wie folgt geändert:",
+            "aa) Nach Nummer 1 wird die folgende Nummer 1a eingefügt:\n„1a. neu,“.", "bb) Die bisherigen Nummern 1a und 1b werden zu den Nummern 1b und 1c.",
+            "b) Nach Absatz 1 werden die folgenden Absätze 2 und 3 eingefügt:\n„(2) N.\n(3) M.“", "c) Die bisherigen Absätze 2 und 3 werden die Absätze 4 und 5.",
+            "2. Nach § 1 wird der folgende § 2 eingefügt:\n„§ 2\nMitte\nNeu.“", "3. Der bisherige § 2 wird § 3."),
+            {"§ 1": ("Eins", "(1) A.\n(2) N.\n(3) M.\n(4) B:\n1. x,\n1a. neu,\n1b. y,\n1c. z.\n(5) C."), "§ 2": ("Mitte", "Neu."), "§ 3": ("Zwei", "Alt.")})
+        # Ohne Umnummerierung gibt es Nummer und Paragraph doppelt, das darf nicht still durchgehen.
+        self.merged(law, "1. Nach § 1 Absatz 2 Nummer 1 wird die folgende Nummer 1a eingefügt:\n„1a. neu,“.", problems=1)
+        self.merged(law, "1. Nach § 1 wird der folgende § 2 eingefügt:\n„§ 2\nMitte\nNeu.“", problems=1)
+
+    def test_rules_report_their_gaps(self):
+        for case in demo.CASES:
+            result = rules.merge(demo.load(case))
+            self.assertTrue(result["problems"] or benchmark.score(datasets.read(demo.DEMO / case), result["sections"]).perfect, case)
+
+    def test_expected_versions_differ_only_where_the_amendment_says(self):
+        for case in demo.CASES:
+            data = datasets.read(demo.DEMO / case)
+            old, new = ({s.identifier: (s.title, s.content) for s in draft.sections_of(data[field])} for field in ("law", "expected"))
+            changed = [key for key in {*old, *new} if old.get(key) != new.get(key)]
+            self.assertTrue(changed, case)
+            for key in changed:
+                self.assertRegex(data["changes"], rf"\b{key[2:]}\b", case)
 
 
 if __name__ == "__main__":

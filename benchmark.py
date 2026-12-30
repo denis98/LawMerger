@@ -10,6 +10,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from difflib import SequenceMatcher
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, NamedTuple
 
@@ -66,15 +67,22 @@ METHODS = {
 LIST_LABEL = r"^\s*(?:\d+[a-z]?\.|[a-z]{1,2}\))\s"
 
 
+GONE = re.compile(r"^\s*(?:\(\d+[a-z]*\)|\d+[a-z]*\.|[a-z]+\))?\s*\(weggefallen\)[.,;]?\s*$", re.M)
+
+
 def words(section, loose):
     if section is None:
-        return []
-    text = f"{section.title}\n{section.content}".replace("(weggefallen)", "")
+        return ()
+    # Ob an der Stelle einer Streichung „3c. (weggefallen)“ steht oder nichts, ist nur eine Frage der Darstellung.
+    text = GONE.sub("", f"{section.title}\n{section.content}").replace("(weggefallen)", "")
+    if "(weggefallen)" in section.title or section.content.strip() and not GONE.sub("", section.content).strip():
+        return ()
     if loose:
         text = re.sub(LIST_LABEL, "", text, flags=re.M)
-    return re.sub("[\u2010\u2011]", "-", text).split()
+    return tuple(re.sub("[\u2010\u2011]", "-", text).split())
 
 
+@lru_cache(maxsize=20000)  # Die Ansicht bewertet jeden Lauf bei jedem Aufbau der Seite neu.
 def edits(old, new):
     """Alle Textstellen, an denen new von old abweicht"""
     return Counter((a, b, tuple(new[c:d])) for kind, a, b, c, d in SequenceMatcher(None, old, new, autojunk=False).get_opcodes() if kind != "equal")
@@ -91,10 +99,13 @@ class Score(NamedTuple):
         return not self.wrong
 
 
+parsed = lru_cache(maxsize=500)(sections_of)
+
+
 def aligned(data, sections):
     """Je Paragraph (Nummer, alt, Soll, Ergebnis, ohne Aufzählungszeichen vergleichen?)"""
     old, target, got = ({paragraph_key(s.identifier): s for s in part}
-                        for part in (sections_of(data["law"]), sections_of(data["expected"]), sections))
+                        for part in (parsed(data["law"]), parsed(data["expected"]), sections))
     for key in dict.fromkeys([*old, *target, *got]):
         # Manche Quellen lassen die Aufzählungszeichen im alten Text weg. Dann kann sie auch das Ergebnis nicht haben.
         loose = bool(key in old and key in target and not re.search(LIST_LABEL, old[key].content, re.M) and re.search(LIST_LABEL, target[key].content, re.M))

@@ -3,6 +3,7 @@
 from dotenv import load_dotenv
 import os
 import re
+from collections import Counter
 
 from langgraph.graph import END
 from langgraph.graph import StateGraph, START
@@ -14,8 +15,8 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import ConfigurableField
 
 from lawtext import (
-    ENUM, Unresolved, find, insert, is_unit, missing_sentences, numbering_ok, order, paragraph_key, quote, renumber, replace, scope,
-    sentences, split_heading, split_law, subsections, unused_quotes, without_page_headers,
+    ENUM, KEY, Unresolved, find, insert, is_unit, label_order, missing_sentences, numbering_ok, order, paragraph_key, quote, renumber, replace, scope,
+    sentences, siblings, slot, split_heading, split_law, subsections, unused_quotes, without_page_headers, without_placeholder,
 )
 
 load_dotenv(override=True)
@@ -121,7 +122,10 @@ So bildest du die Befehle ab:
 - „Folgender Absatz 2 wird angefügt“: insert, selector "Absatz 2", newvalue beginnt mit "(2)".
 - „Der Wortlaut wird Absatz 1“: insert, selector "am Anfang", newvalue "(1)".
 - „Nach § 1 wird folgender § 1a eingefügt“: insert, paragraph "§ 1a", selector leer, Überschrift in title, übriger Text in newvalue.
-- „Die bisherige Nummer 2 wird Nummer 3“: change, selector "Nummer 2", oldvalue "2.", newvalue "3.". Bei „Die bisherigen Absätze 2 und 3 werden die Absätze 3 und 4“ ein Eintrag je Absatz: oldvalue "(2)", newvalue "(3)", dann oldvalue "(3)", newvalue "(4)".
+- „Absatz 3 wird durch den folgenden Absatz 3 ersetzt: Y“ bedeutet „wird wie folgt gefasst“, „Nummer 1 wird gestrichen“ bedeutet „wird aufgehoben“.
+- „§ 4 wird zu § 3“ oder „Der bisherige § 4 wird § 3“: change, paragraph "§ 4", selector leer, oldvalue "§ 4", newvalue "§ 3".
+- „In der Angabe vor Nummer 1“ oder „Im Satzteil vor Nummer 1“: selector "Absatz 1 Satzteil vor Nummer 1".
+- „Die bisherige Nummer 2 wird (zu) Nummer 3“: change, selector "Nummer 2", oldvalue "2.", newvalue "3.". Bei „Die bisherigen Absätze 2 und 3 werden die Absätze 3 und 4“ ein Eintrag je Absatz: oldvalue "(2)", newvalue "(3)", dann oldvalue "(3)", newvalue "(4)".
 
 Nenne im selector immer auch den Absatz, wenn das Änderungsgesetz ihn an übergeordneter Stelle nennt.
 
@@ -173,7 +177,7 @@ class AmendmentParserState(TypedDict):
 def load_amendments(state: AmendmentParserState) -> AmendmentParserState:
     amendments = without_page_headers(state.get("amendments"))
     instructions = extract_chain.invoke({"input": amendments}).instructions
-    used = [text for i in instructions for text in (i.oldvalue, i.newvalue, i.title)]
+    used = [text for i in instructions for text in (i.oldvalue, i.newvalue, f"{i.title} {i.newvalue}")]
     problems = [f"Übersehen, bitte prüfen: „{' '.join(q.split())[:100]}“ aus dem Änderungsgesetz gehört zu keiner Änderung."
                 for q in unused_quotes(amendments, used)]
     problems += [f"Bitte prüfen, nicht alle Sätze übernommen: {command}"
@@ -216,12 +220,16 @@ def locate(content: str, inst: Instruction, start: int, end: int, task: str, che
 
 def target_spans(content: str, inst: Instruction, locate=locate):
     """Stellen, die ersetzt oder gestrichen werden oder hinter denen eingefügt wird."""
-    ranges, exact = scope(content, inst.selector)
+    # „vor Nummer 1“ ist beim Ändern der Satzteil davor, nur beim Einfügen eine Stelle.
+    selector = re.sub(rf"\b(?<!Satzteil )(?<!Angabe )(?<!teil )(?<!Teil )(?=vor (?:Nummer|Buchstabe|Doppelbuchstabe)\b)", "Satzteil ", inst.selector)
+    ranges, exact = scope(content, selector)
     start, end = ranges[0][0], ranges[-1][1]
-    if exact and re.fullmatch("[.,;:]", inst.oldvalue) and re.search(r"\bEnde\b", inst.selector):
-        if content[end - 1] != inst.oldvalue:
+    if exact and inst.oldvalue and re.search(r"\bEnde\b", inst.selector):
+        last = find(content[start:end], inst.oldvalue)[-1:]
+        if last and start + last[0][1] == end:
+            return [(start + last[0][0], end)]
+        if re.fullmatch("[.,;:]", inst.oldvalue):
             raise Unresolved(f"„{inst.oldvalue}“ steht nicht am Ende dieser Stelle")
-        return [(end - 1, end)]
     if inst.oldvalue:
         if not inst.selector and len(subsections(content)) > 1:
             raise Unresolved("Der Absatz ist nicht angegeben")
@@ -266,14 +274,28 @@ def change(content: str, inst: Instruction, locate=locate) -> str:
             raise Unresolved("Neu gefasst ist nur ein Absatz, der Befehl nennt aber den ganzen Paragraphen")
         return inst.newvalue
     if re.fullmatch(ENUM, inst.oldvalue) and re.fullmatch(ENUM, inst.newvalue):
-        # Die Nummer im Selector ist hier die bisherige, gesucht wird nur im Absatz.
-        absatz = re.match(r"Absatz\s+\d+[a-z]?", inst.selector) if not inst.oldvalue.startswith("(") else None
-        (span,), _ = scope(content, absatz[0] if absatz else "")
-        return renumber(content, *span, inst.oldvalue, inst.newvalue)
+        # Die letzte Nummer im Selector ist hier die umbenannte selbst, gesucht wird in der Einheit darüber.
+        old, new = inst.oldvalue.strip("()."), inst.newvalue.strip("().")
+        around = re.sub(r"\W*\b(?:Absatz|Nummer|(?:Doppelb|B)uchstabe)\s+(\w+)$", lambda m: "" if m[1] in (old, new) else m[0], inst.selector)
+        absatz = re.match(r"Absatz\s+\d+[a-z]?", inst.selector)
+        for place in dict.fromkeys(("",) if inst.oldvalue[0] == "(" else (around, absatz[0] if absatz else "")):
+            spans, exact = scope(content, place)
+            if exact and len(spans) == 1:
+                return renumber(content, *spans[0], inst.oldvalue, inst.newvalue)
+        raise Unresolved("Die Aufzählung ist nicht eindeutig")
     spans, new = target_spans(content, inst, locate), inst.newvalue
+    if not inst.oldvalue and len(spans) > 1:
+        # „Satz 1 und 2 wird wie folgt gefasst“: Der neue Wortlaut tritt einmal an die Stelle aller genannten Einheiten.
+        if any(content[left[1]:right[0]].strip() for left, right in zip(spans, spans[1:])):
+            raise Unresolved("Die neu gefassten Stellen stehen nicht hintereinander")
+        spans = [(spans[0][0], spans[-1][1])]
     label = re.match(rf"{ENUM}\s", content[spans[0][0]:])
     if not inst.oldvalue and label and not re.match(ENUM, new):
         new = label[0] + new
+    listed = re.match(rf"(?!\(){ENUM}\s", new)
+    if not inst.oldvalue and listed and (not label or label[0][0] == "("):
+        # Sonst ginge die Einleitung vor der Aufzählung verloren.
+        raise Unresolved(f"Neu gefasst ist „{listed[0].strip()}“, der Befehl nennt aber eine größere Stelle")
     return replace(content, spans, new)
 
 
@@ -281,9 +303,13 @@ def drop(content: str, inst: Instruction, locate=locate) -> str:
     if not inst.oldvalue:
         if not inst.selector:
             return "(weggefallen)"
-        absatz = re.fullmatch(r"Absatz\s+(\d+[a-z]?)", inst.selector)
-        if absatz:
-            return replace(content, target_spans(content, inst, locate), f"({absatz[1]}) (weggefallen)")
+        if re.fullmatch(r"Abs[aä]tz\w*\s+\d+[a-z]?(?:\s*(?:,|und|bis)\s*\d+[a-z]?)*", inst.selector):
+            for start, end in sorted(target_spans(content, inst, locate), reverse=True):
+                label = re.match(r"\(\d+[a-z]?\)", content[start:])
+                if not label:
+                    raise Unresolved("Der Paragraph hat keine Absätze")
+                content = replace(content, [(start, end)], f"{label[0]} (weggefallen)")
+            return content
     return replace(content, target_spans(content, inst, locate), "")
 
 
@@ -297,9 +323,8 @@ def insert_text(content: str, inst: Instruction, locate=locate) -> str:
     if number:
         parts = subsections(content)
         after = re.search(r"\bnach Absatz\s+(\d+[a-z]?)$", inst.selector)
-        previous = [end for key, _, end in parts if after and key == after[1]][:1] or \
-                   [end for key, _, end in parts if order(key) < order(number[1])]
-        return insert(content, max(previous) if previous else 0 if parts else len(content), new)
+        position = slot(parts, number[1], after and after[1])
+        return without_placeholder(insert(content, position or (0 if parts else len(content)), new), f"({number[1]})")
     if inst.oldvalue:
         for _, end in sorted(target_spans(content, inst, locate), reverse=True):
             content = insert(content, end, new)
@@ -308,15 +333,24 @@ def insert_text(content: str, inst: Instruction, locate=locate) -> str:
     ranges, exact = scope(content, inst.selector[in_front.end():] if in_front else inst.selector)
     if exact and in_front:
         return insert(content, ranges[0][0], new)
-    if exact and re.search(r"\bnach\b.*(?:Nummer|[Bb]uchstabe)\s+\w+$", inst.selector):
+    named = re.search(r"(?:Nummer|[Bb]uchstabe)\s+(\w+)$", inst.selector)
+    if exact and named and re.match(rf"{ENUM}\s", new) and label_order(re.match(ENUM, new)[0]) > label_order(named[1]) \
+            or exact and re.search(r"\bnach\b", inst.selector) and named:
         if not re.match(rf"{ENUM}\s", new):
             raise Unresolved("Die Nummer fehlt im neuen Text")
-        return insert(content, ranges[0][1], new)
+        units = siblings(content, ranges[-1][0])
+        label = re.match(ENUM, new)[0]
+        content = insert(content, slot(units, label, units[0][0]), new)
+        return without_placeholder(content, label, units[0][1], siblings(content, units[0][1])[-1][2])
     if exact:
         if not re.search(r"\bSatz|\bEnde\b", inst.selector):
             raise Unresolved("Die genaue Einfügestelle fehlt")
-        last = sentences(content, *ranges[-1])[-1]
-        return insert(content, last[1], new, after_list="\n" in content[slice(*last)])
+        if not inst.each and re.search(r"^\(", content[ranges[0][1]:ranges[-1][0]], re.M):
+            raise Unresolved("Der Befehl nennt mehrere Absätze, aber nicht „jeweils“")
+        for span in reversed(ranges if inst.each else ranges[-1:]):
+            last = sentences(content, *span)[-1]
+            content = insert(content, last[1], new, after_list="\n" in content[slice(*last)])
+        return content
 
     def position(spans, before):
         if len(spans) != 1:
@@ -324,6 +358,44 @@ def insert_text(content: str, inst: Instruction, locate=locate) -> str:
         return insert(content, spans[0][0] if before else spans[0][1], new)
 
     return locate(content, inst, ranges[0][0], ranges[-1][1], f"Dort wird „{new}“ eingefügt. Gib als einen Ausschnitt die letzten fünf bis zehn Wörter unmittelbar vor der Einfügestelle an, samt Satzzeichen.", position)
+
+
+FORMS = {"Absatz": "({})", "Nummer": "{}.", "Buchstabe": "{})", "Doppelbuchstabe": "{})"}
+
+
+def place_not_words(operation, texts, amendments, content):
+    """„Nummer 1 wird gestrichen“ nennt eine Stelle. Manche Modelle melden sie als Wörter, die im Text stehen sollen."""
+    names = "|".join(FORMS)
+    old, new, selector = (texts[field] for field in ("oldvalue", "newvalue", "selector"))
+    before, after = (re.fullmatch(rf"(?:({names})\s+|\(?)({KEY})[.)]?", text) for text in (old, new))
+    if not before or operation == "insert" or operation == "change" and not after:
+        return {}
+    if f"„{old}“" in amendments:
+        # Zitierte Wörter sind wirklich gemeint, wenn sie an der Stelle auch stehen.
+        try:
+            ranges, _ = scope(content, selector)
+        except Unresolved:
+            return {}
+        if any(find(content[a:b], old) for a, b in ranges):
+            return {}
+    last = re.search(rf"\b({names})\s+({KEY})$", selector)
+    named = last and last[2] in (before[2], after and after[2]) and last[1]
+    unit = before[1] or operation == "change" and named
+    if not unit:
+        # Nur „17f“: Die Schreibweise am Zeilenanfang zeigt, was gemeint ist.
+        found = {name for name, form in FORMS.items() if re.search(rf"^{re.escape(form.format(before[2]))}\s", content, re.M)
+                 and (name != "Buchstabe" or len(before[2]) == 1) and (name != "Doppelbuchstabe" or len(before[2]) == 2)}
+        if operation == "drop" and named:
+            found.add(named)
+        if len(found) > 1:
+            raise Unresolved(f"„{old}“ kann mehrere Stellen meinen")
+        if not found:
+            return {}
+        unit, = found
+    if operation == "drop":
+        place = f"{unit} {before[2]}"
+        return {"oldvalue": "", "selector": selector if selector.endswith(place) else f"{selector} {place}".strip()}
+    return {"oldvalue": FORMS[unit].format(before[2]), "newvalue": FORMS[unit].format(after[2])}
 
 
 def process(state: AmendmentParserState, edit) -> AmendmentParserState:
@@ -339,6 +411,13 @@ def process(state: AmendmentParserState, edit) -> AmendmentParserState:
     absatz = re.match(r"\s*§\s*\d+[a-z]?\s+(Absatz\s+\d+[a-z]?.*)", inst.paragraph)
     if absatz and "Absatz" not in texts["selector"]:
         texts["selector"] = f"{absatz[1].strip()} {texts['selector']}".strip()
+    content = next((s.content for s in sections if paragraph_key(s.identifier) == paragraph_key(inst.paragraph)), "")
+    unclear = None
+    try:
+        texts |= place_not_words(inst.operation, texts, state.get("amendments"), content)
+    except Unresolved as e:
+        unclear = e
+    heading = None
     if inst.operation == "insert":
         # "nach Satz 1" mit "Satz 1" als oldvalue meint die Stelle, nicht die Wörter. Zitierte Wörter stehen in Anführungszeichen.
         quoted = f"„{texts['oldvalue']}“" in state.get("amendments")
@@ -350,6 +429,11 @@ def process(state: AmendmentParserState, edit) -> AmendmentParserState:
             inst = inst.model_copy(update={"paragraph": heading[0]})
             texts["selector"] = texts["oldvalue"] = ""
     key = paragraph_key(inst.paragraph)
+    whole = inst.operation == "insert" and not texts["selector"] and not texts["oldvalue"] and bool(texts["title"] or heading)
+    # „§ 4 wird zu § 3“. „In § 4 wird die Angabe „§ 4“ durch die Angabe „§ 3“ ersetzt“ steht dagegen in Anführungszeichen.
+    target = re.fullmatch(r"§\s*(\d+[a-z]?)", texts["newvalue"] or texts["title"])
+    renamed = target and inst.operation == "change" and not texts["selector"] and target[1] != key \
+        and texts["oldvalue"] in ("", inst.paragraph.strip()) and f"„{texts['newvalue'] or texts['title']}“" not in state.get("amendments")
     if not texts["selector"] and not texts["oldvalue"]:
         texts["title"], texts["newvalue"] = split_heading(key, texts["title"], texts["newvalue"])
     for field in ("newvalue", "title"):
@@ -363,9 +447,26 @@ def process(state: AmendmentParserState, edit) -> AmendmentParserState:
     texts["oldvalue"] = re.sub("‚([^‚‘]*)‘", r"„\1“", texts["oldvalue"])
     inst = inst.model_copy(update=texts)
 
-    index = next((i for i, s in enumerate(sections) if paragraph_key(s.identifier) == key), None)
+    # Ein neuer Paragraph kann eine Nummer bekommen, die der bisherige erst danach abgibt. Umnummeriert wird darum der letzte.
+    places = {paragraph_key(s.identifier): i for i, s in enumerate(sections)} if renamed else \
+        {paragraph_key(s.identifier): i for i, s in reversed(list(enumerate(sections)))}
+    index = places.get(key)
+    empty = lambda section: section.content.strip() in ("", "(weggefallen)")
     try:
-        if index is not None:
+        if unclear:
+            raise unclear
+        if renamed and index is not None:
+            sections[index] = sections[index].model_copy(update={"identifier": f"§ {target[1]}"})
+            sections = [s for i, s in enumerate(sections) if i == index or paragraph_key(s.identifier) != target[1] or not empty(s)]
+        elif whole and index is not None and inst.newvalue:
+            new = sections[index].model_copy(update={"title": inst.title, "content": inst.newvalue})
+            sections[index:index + empty(sections[index])] = [new]
+        elif index is not None and "Überschrift" in inst.selector:
+            if not inst.oldvalue and inst.operation != "change":
+                raise Unresolved("Die Stelle in der Überschrift fehlt")
+            title = edit(sections[index].title, inst.model_copy(update={"selector": ""})) if inst.oldvalue else inst.title or inst.newvalue
+            sections[index] = sections[index].model_copy(update={"title": title})
+        elif index is not None:
             section = sections[index]
             repealed = inst.operation == "drop" and not inst.selector and not inst.oldvalue
             sections[index] = section.model_copy(update={
@@ -380,8 +481,12 @@ def process(state: AmendmentParserState, edit) -> AmendmentParserState:
     except Unresolved as e:
         problems.append(f"Nicht eingearbeitet, {name}: {e}")
     if not rest:
-        problems += [f"Bitte prüfen, {s.identifier}: Die Absätze sind nicht fortlaufend nummeriert, vermutlich fehlt eine Änderung."
-                     for s in sections if not numbering_ok(s.content)]
+        messy = {paragraph_key(identifier) for identifier, _, content, _ in split_law(state.get("original") or "") if not numbering_ok(content)}
+        problems += [f"Bitte prüfen, {s.identifier}: Die Absätze oder Nummern sind nicht fortlaufend nummeriert, vermutlich fehlt eine Änderung."
+                     for s in sections if not numbering_ok(s.content) and paragraph_key(s.identifier) not in messy]
+        count = Counter(s.identifier for s in sections)
+        problems += [f"Bitte prüfen, {name}: Den Paragraphen gibt es jetzt doppelt, vermutlich fehlt eine Umnummerierung."
+                     for name in count if count[name] > 1]
     return {"sections": sections, "instructions": rest, "problems": problems}
 
 def change_passage(state: AmendmentParserState) -> AmendmentParserState:

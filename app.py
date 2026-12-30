@@ -6,7 +6,7 @@ import streamlit as st
 import benchmark
 import datasets
 import tree
-from demo import CASES, DEMO
+from demo import CASES, DEMO, GROUPS
 from draft import draft, law_name, sections_of
 from graph import MODELS, OPERATIONS, app, model_config
 from lawtext import join_law, paragraph_key, split_articles
@@ -298,7 +298,15 @@ def compare_view(case):
         st.caption("  \n".join(f"**{name}:** {method.description}" for name, method in benchmark.METHODS.items()))
         models = st.multiselect("Sprachmodelle", list(MODELS), [name for name in MODELS if MODELS[name].startswith("groq/")][:2])
         custom = st.text_input("Weitere Modelle (optional)", placeholder="groq/openai/gpt-oss-20b, deepinfra/…", help="anbieter/modell-id, mehrere mit Komma getrennt")
-        laws = st.multiselect("Gesetze", list(data), list(data), help="Eigene Datensätze erscheinen hier, wenn sie Änderungsgesetz und neue Fassung enthalten.")
+        groups = {f"{group} ({len(cases)})": [names[case] for case in cases] for group, cases in GROUPS.items()}
+        if own := [name for name in data if name.endswith("(eigener Datensatz)")]:
+            groups[f"Eigene Datensätze ({len(own)})"] = own
+        chosen = st.pills("Gesetze", list(groups), selection_mode="multi", default=list(groups)[:1], help=(
+            "Was die Methoden bei fremden Texten leisten, zeigt die zweite Auslosung. An den anderen beiden Gruppen sind Regeln, Prompt und "
+            "Code entstanden oder nachgebessert worden, dort schneiden sie zu gut ab. Eigene Datensätze brauchen Änderungsgesetz und neue Fassung."))
+        laws = [name for group in chosen for name in groups[group]]
+        with st.popover("Einzelne Gesetze wählen"):
+            laws = st.multiselect("Diese Gesetze messen", list(data), laws)
         repeats = st.number_input("Läufe je Gesetz und Modell", 1, 5, 1, help="Modelle antworten nicht immer gleich. Mehrere Läufe zeigen, wie stark sie schwanken.")
         model_ids = list(dict.fromkeys([MODELS[name] for name in models] + [part.strip() for part in custom.split(",") if part.strip()]))
         asking = sum(benchmark.METHODS[method].needs_model for method in methods) * len(model_ids) * len(laws) * repeats
@@ -318,7 +326,7 @@ def compare_view(case):
         return
     if st.session_state.get("vergleich") not in saved:
         st.session_state["vergleich"] = saved[0]
-    report = benchmark.load(st.selectbox("Ergebnis vom", saved, key="vergleich", format_func=lambda name: name.replace(".", ":")))
+    report = benchmark.load(st.selectbox("Ergebnis vom", saved, key="vergleich", format_func=result_label))
     if len(report["runs"]) < report["planned"]:
         st.warning(f"Dieser Vergleich ist unvollständig, {len(report['runs'])} von {report['planned']} Läufen sind fertig. "
                    "Die Zeilen beruhen auf verschiedenen Gesetzen und lassen sich nicht direkt vergleichen.")
@@ -328,14 +336,15 @@ def compare_view(case):
                "bei einer Störung des Anbieters zählt er nicht. Die Zeit enthält Wartezeiten beim Anbieter.")
 
     st.write("#### Je Gesetz")
-    titles = list(dict.fromkeys(map(benchmark.title, report["runs"])))
-    cell = lambda law, title: " / ".join(benchmark.verdict(report, run) for run in sorted(report["runs"], key=lambda r: r["run"])
+    place = {(row["Methode"], row["Modell"]): number for number, row in enumerate(benchmark.summary(report))}
+    titles = sorted(set(map(benchmark.title, report["runs"])), key=lambda title: place[tuple((title + " · keins").split(" · ")[:2])])
+    badge = lambda text: f'<span class="tag {"new" if text == "✓" else "open" if text == "abgebrochen" else "gone"}">{html.escape(text)}</span>'
+    cell = lambda law, title: " ".join(badge(benchmark.verdict(report, run)) for run in sorted(report["runs"], key=lambda r: r["run"])
                                          if run["case"] == law and benchmark.title(run) == title)
-    color = lambda text: "" if not text else "new" if set(text) <= set("✓ /") else "open" if "abgebrochen" in text else "gone"
-    head = "".join(f"<th>{'<br>'.join(html.escape(part) for part in title.split(' · '))}</th>" for title in sorted(titles))
+    head = "".join(f"<th>{'<br>'.join(html.escape(part) for part in title.split(' · '))}</th>" for title in titles)
     rows = "".join(f"<tr><th>{html.escape(law)}</th>" + "".join(
-        f'<td><span class="tag {color(text)}">{html.escape(text)}</span></td>' for title in sorted(titles) for text in [cell(law, title)]) + "</tr>" for law in report["cases"])
-    st.html(f'<div class="tree matrix"><table><thead><tr><th>Gesetz</th>{head}</tr></thead><tbody>{rows}</tbody></table></div>')
+        f"<td>{cell(law, title)}</td>" for title in titles) + "</tr>" for law in report["cases"])
+    st.html(f'<div class="tree matrix" lang="de"><table><thead><tr><th>Gesetz</th>{head}</tr></thead><tbody>{rows}</tbody></table></div>')
 
     st.write("#### Fehler ansehen")
     flawed = [run for run in report["runs"] if benchmark.verdict(report, run) != "✓"]
@@ -354,6 +363,12 @@ def compare_view(case):
     st.caption("Abweichung vom Soll: Rot fehlt im Ergebnis, Grün steht nur im Ergebnis.")
     body, _ = render(*benchmark.deviation(report["cases"][run["case"]], run), INLINE, True)
     st.html(body)
+
+
+def result_label(name):
+    report = benchmark.load(name)
+    group = next((group for group, cases in GROUPS.items() if set(report["cases"]) == {names[case] for case in cases}), "eigene Auswahl")
+    return f"{name.replace('.', ':')} · {len(report['cases'])} Gesetze, {group}"
 
 
 def show_summary(place, report):
@@ -377,7 +392,7 @@ if st.session_state.get("auswahl") not in [OWN, *names]:
 # Beim Vergleich fehlt das Auswahlfeld. Ohne diese Zuweisung zeigt es danach den ersten Eintrag statt der Wahl.
 case = st.session_state["auswahl"] = st.session_state["auswahl"]
 if VIEWS[view] is not compare_view:
-    case = choice_box.selectbox("Gesetz", [OWN, *(n for n in names if n.startswith(SAVED)), *CASES], key="auswahl", format_func=lambda c: names.get(c, c))
+    case = choice_box.selectbox("Gesetz", [OWN, *(n for n in names if n.startswith(SAVED)), *sorted(CASES, key=lambda c: names[c].casefold())], key="auswahl", format_func=lambda c: names.get(c, c))
 with manage_box:
     dataset_panel()
 VIEWS[view](case)

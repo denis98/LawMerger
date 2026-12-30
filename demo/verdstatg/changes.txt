@@ -1,0 +1,13 @@
+Artikel 7
+Änderung des Verdienststatistikgesetzes
+Das Verdienststatistikgesetz vom 21. Dezember 2006 (BGBl. I S. 3291), das zuletzt durch Artikel 5 des Gesetzes
+vom 22. Dezember 2025 (BGBl. 2025 I Nr. 354) geändert worden ist, wird wie folgt geändert:
+§ 6 wird wie folgt geändert:
+1. Absatz 2 wird durch den folgenden Absatz 2 ersetzt:
+„(2) Das jeweils zuständige statistische Landesamt erstellt für jede Beschäftigte und jeden Beschäftigten ein
+kryptografisch erzeugtes Pseudonym nach dem Stand der Technik. Das Pseudonym wird aus den
+Hilfsmerkmalen nach § 7 Nummer 3 gebildet. Das Pseudonym wird spätestens nach Abschluss der statistischen
+Aufbereitung erstellt. Daran anschließend werden diese Hilfsmerkmale unverzüglich gelöscht.“
+2. Absatz 5 wird durch den folgenden Absatz 5 ersetzt:
+„(5) Die Pseudonyme werden fünf Jahre nach der letzten Erhebung zu der oder dem Beschäftigten gelöscht.
+Die in Absatz 4 dargestellten Zusammenführungen werden 15 Jahre nach der letzten Erhebung gelöscht.“

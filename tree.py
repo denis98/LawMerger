@@ -5,7 +5,7 @@ from itertools import groupby
 from typing import NamedTuple
 
 from draft import align, flat
-from lawtext import ENUM, LEVELS, MONTHS, items, order, paragraph_key, sentences, subsections, without_page_headers
+from lawtext import ENUM, LEVELS, MONTHS, QUOTE, items, order, paragraph_key, sentences, subsections, without_page_headers
 from view import markup, merged
 
 CHANGED, ALL, NONE = "Geänderte", "Alles", "Nichts"
@@ -38,8 +38,9 @@ CSS = """<style>
 .tree.matrix table { border-collapse: collapse; width: 100%; margin: 0; }
 .tree.matrix th, .tree.matrix td { border: 0; border-bottom: 1px solid rgba(128,128,128,.25); padding: .4rem .6rem; text-align: left; font-size: .85rem; vertical-align: top; }
 .tree.matrix tr:last-child > * { border-bottom: 0; }
-.tree.matrix .tag { margin-left: 0; white-space: normal; display: inline-block; }
-.tree.matrix .tag:empty { display: none; }
+.tree.matrix th:first-child { position: sticky; left: 0; background: Canvas; min-width: 9rem; hyphens: auto; }
+@media (min-width: 701px) { .tree.matrix th:first-child { min-width: 14rem; } }
+.tree.matrix .tag { margin-left: 0; white-space: nowrap; }
 @media (max-width: 700px) { .tree { padding: .4rem; } .tree .kids { margin-left: .2rem; padding-left: .4rem; } }
 </style>"""
 
@@ -194,7 +195,6 @@ def render(old_sections, new_sections, expand=CHANGED, unresolved=None):
 # Das Änderungsgesetz als Baum: Artikel, Nummer, Buchstabe, Doppelbuchstabe, neuer Wortlaut
 
 DEPTHS = (*LEVELS, ("Dreifachbuchstabe", "(?:" + "|".join(c * 3 for c in "abcdefghijklmnopqrstuvwxyz") + r")\)"))
-QUOTE = r"„[^“]*“"
 NUMBER = r"(?:\d+[a-z]?|[a-z]{1,2})\b"
 UNIT = r"(?:Absatz|Absätze|Nummern?|Satz|Sätze|Buchstaben?|Doppelbuchstaben?|§§?)"
 VERBS = (
@@ -204,7 +204,7 @@ VERBS = (
     (r"\bgestrichen\b", "gone", "gestrichen"),
     (r"\baufgehoben\b", "gone", "aufgehoben"),
     # „wird Absatz 3“, aber nicht „wird Absatz 3 aufgehoben“
-    (rf"\b(?:wird|werden)\s+(?:die\s+)?{UNIT}\s+{NUMBER}(?:\s*(?:,|und|bis)\s*{NUMBER})*\s*(?:[.;,]|$|und\s+(?:wird|werden|de[rnm]|die|das)\b)", "", "umnummeriert"),
+    (rf"\b(?:wird|werden)\s+(?:die\s+|zu\s+(?:de[mnr]\s+)?)?{UNIT}\s+{NUMBER}(?:\s*(?:,|und|bis)\s*{NUMBER})*\s*(?:[.;,]|$|und\s+(?:wird|werden|de[rnm]|die|das)\b)", "", "umnummeriert"),
 )
 
 
