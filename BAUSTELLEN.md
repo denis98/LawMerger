@@ -98,8 +98,7 @@ einem Lauf über alle 64 Gesetze 62, ohne unbemerkte Fehler. Diese Werte sind zu
 
 ## Aufräumen
 
-20. `.ipynb_checkpoints/`, `__pycache__/`, `data.pkl` und `inst.pkl` liegen im Repo. Die beiden Pickle-Dateien nutzt kein Code mehr.
-21. Das Notebook enthält noch den alten Stand der Logik, `graph.py` ist maßgeblich.
+20. Das Notebook enthält noch den alten Stand der Logik, `graph.py` ist maßgeblich.
 
 ## Behoben
 
