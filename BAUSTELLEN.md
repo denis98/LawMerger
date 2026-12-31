@@ -96,10 +96,6 @@ einem Lauf über alle 64 Gesetze 62, ohne unbemerkte Fehler. Diese Werte sind zu
 19. Verweigert Claude oder GPT eine Antwort, bricht der Lauf ab. Ein Ausweichmodell ist absichtlich nicht eingestellt, sonst würde der Vergleich
     unbemerkt ein anderes Modell messen.
 
-## Aufräumen
-
-20. Das Notebook enthält noch den alten Stand der Logik, `graph.py` ist maßgeblich.
-
 ## Behoben
 
 - `requirements.txt` war nicht installierbar (zwei Versionen von ipython).

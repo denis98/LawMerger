@@ -179,7 +179,7 @@ def locate(content: str, inst: Instruction, start: int, end: int, task: str, che
 def target_spans(content: str, inst: Instruction, locate=locate):
     """Stellen, die ersetzt oder gestrichen werden oder hinter denen eingefügt wird."""
     # „vor Nummer 1“ ist beim Ändern der Satzteil davor, nur beim Einfügen eine Stelle.
-    selector = re.sub(rf"\b(?<!Satzteil )(?<!Angabe )(?<!teil )(?<!Teil )(?=vor (?:Nummer|Buchstabe|Doppelbuchstabe)\b)", "Satzteil ", inst.selector)
+    selector = re.sub(r"\b(?<!Satzteil )(?<!Angabe )(?<!teil )(?<!Teil )(?=vor (?:Nummer|Buchstabe|Doppelbuchstabe)\b)", "Satzteil ", inst.selector)
     ranges, exact = scope(content, selector)
     start, end = ranges[0][0], ranges[-1][1]
     if exact and inst.oldvalue and re.search(r"\bEnde\b", inst.selector):

@@ -1,7 +1,6 @@
 # LawMerger
 Contribution to Munich Hacking Legal Hackathon
 
-The notebook was used to develop and test nodes from the LangGraph-Workflow step-by-step and was later transfered to graph.py.
 Final solution is a Streamlit-App (my first one), which shows the user the current values for the LangGraph-State.
 You can also compare the original version with the modified version.
 
