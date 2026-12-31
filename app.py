@@ -5,17 +5,21 @@ from collections import Counter
 import streamlit as st
 import benchmark
 import datasets
+import synopsis
 import tree
+from amendment import as_of, fits, foreign, german, in_force, parts
 from demo import CASES, DEMO, GROUPS
 from draft import draft, law_name, sections_of
-from graph import OPERATIONS, app
+from graph import OPERATIONS, Instruction, LawSection, Step, app, replay
 from lawtext import join_law, paragraph_key, split_articles
 from providers import MODELS, PROVIDERS, connect, connected, explain, model_config, provider_of
-from rules import second_opinion
-from view import CLEAN, CSS, INLINE, SYNOPSIS, markup, render
+from rules import merge, second_opinion
+from view import CLEAN, CSS, INLINE, SYNOPSIS, lines, markup, render
 
 OWN = "Eigener Text"
 TREE = "Baum"
+MODEL, RULES = "Sprachmodell", "Feste Regeln"
+NEW_COMMAND = "Neuer Befehl"
 SAVED = "gespeichert:"  # Kennung eigener Datensätze in der Auswahl
 
 st.set_page_config(
@@ -24,7 +28,11 @@ st.set_page_config(
     layout="wide",
 )
 st.logo("logo.png")
-st.markdown(CSS + tree.CSS, unsafe_allow_html=True)
+st.markdown(CSS + tree.CSS + """<style>
+.law.brief { margin: 0; padding: .6rem 1rem; max-width: none; }
+.law.now { max-height: 18rem; overflow-y: auto; }
+[data-baseweb="tag"], [data-baseweb="tag"] span { max-width: none !important; }
+</style>""", unsafe_allow_html=True)
 
 
 def load(case):
@@ -40,14 +48,13 @@ def filename(name, ending):
     return (re.sub(r"[^A-Za-z0-9-]+", "_", plain).strip("_") or "Gesetz") + ending
 
 
-def compare(old, new, problems=()):
-    """Beide Fassungen in der gewählten Ansicht"""
+def compare(old, new, unresolved=None):
+    """Beide Fassungen in der gewählten Ansicht. unresolved: {Paragraph: Anzahl offener Änderungen}"""
     left, right = st.columns([2, 1], vertical_alignment="bottom")
     mode = left.radio("Ansicht", [TREE, SYNOPSIS, INLINE, CLEAN], horizontal=True)
     if mode == TREE:
         expand = right.radio("Aufklappen", [tree.CHANGED, tree.ALL, tree.NONE], horizontal=True)
-        missing = [re.match(r"Nicht eingearbeitet, [^§]*(§\s*\d+[a-z]?)", problem) for problem in problems]
-        st.html(tree.render(old, new, expand, Counter(paragraph_key(m[1]) for m in missing if m)))
+        st.html(tree.render(old, new, expand, unresolved))
         return
     only = right.toggle("Nur geänderte Paragraphen", value=True, disabled=mode == CLEAN)
     body, hidden = render(old, new, mode, only)
@@ -160,89 +167,311 @@ def text_field(label, name, **options):
     return texts[name]
 
 
+def choose_changes(law, raw):
+    """Welche Artikel eines Mantelgesetzes und welcher Stand eingearbeitet werden: (Änderungsgesetz, Hinweise für die Synopse)"""
+    articles = split_articles(raw)
+    force = in_force(raw)
+    if len(articles) < 2 and not force:
+        return raw, []
+    mark = hash((law_name(law), raw))  # Ein anderes Gesetz bekommt eine neue Vorauswahl.
+    chosen = articles
+    if len(articles) > 1:
+        chosen = st.multiselect("Welche Artikel ändern dieses Gesetz?", articles, [a for a in articles if fits(law, a[1])], key=f"artikel-{mark}",
+                                format_func=lambda a: a[0], placeholder="Artikel wählen", help="Vorausgewählt sind die Artikel, die dieses Gesetz nennen.")
+    amendments = "".join(text for title, text in articles if title in [c[0] for c in chosen])
+    if not force or not chosen:
+        return amendments, []
+    if force.waiting:
+        published = st.date_input("Tag der Verkündung", None, format="DD.MM.YYYY", key=f"verkündet-{mark}", help="Davon hängt das Inkrafttreten ab. Der Tag steht im Kopf des Bundesgesetzblatts.")
+        force = in_force(raw, published)
+    starts = {}
+    for part in parts(amendments, force.special):
+        starts.setdefault(force.of(part.path), []).append(part)
+    dates = sorted(day for day in starts if day)
+    for sentence in force.unread:
+        st.warning(f"Diesen Satz zum Inkrafttreten konnte die App nicht auswerten, bitte bei der Auswahl der Artikel beachten: „{sentence}“")
+    if not dates:
+        return amendments, []
+    day = dates[0]
+    if len(dates) > 1:
+        day = st.selectbox("Fassung, die gilt ab", dates, len(dates) - 1, format_func=german, key=f"stand-{mark}",
+                           help="Das Änderungsgesetz tritt in Stufen in Kraft. Eingearbeitet wird alles, was an diesem Tag gilt.")
+    amendments, later = as_of(amendments, force, day)
+    if later:
+        st.info("An diesem Tag noch nicht in Kraft und deshalb nicht eingearbeitet: " + ", ".join(f"{part.name} (ab {german(start)})" for start, part in later) + ".")
+    elif len(dates) == 1:
+        st.caption(f"Tritt am {german(day)} in Kraft." + (" Für einzelne Teile ist kein Datum bekannt." if None in starts else ""))
+    return amendments, [f"Fassung, die ab {german(day)} gilt."]
+
+
 def merge_view(case):
     """Hinweg: Gesetz + Änderungsgesetz -> neue Fassung"""
-    model_name = model_choice(model_box.selectbox, "Sprachmodell", next(iter(MODELS)))
-    custom_model = model_box.text_input(
-        "Anderes Modell (optional)",
-        placeholder="groq/openai/gpt-oss-20b",
-        help=f"Format: anbieter/modell-id, Anbieter: {', '.join(PROVIDERS)}. Hat Vorrang vor der Auswahl oben.",
-    )
-    model_id = custom_model.strip() or MODELS[model_name]
-    connect_panel([provider_of(model_id)])
+    with_model = model_box.radio("Wer liest das Änderungsgesetz?", [MODEL, RULES], 0 if any(map(connected, PROVIDERS)) else 1, key="leser", captions=[
+        "Versteht freie Formulierungen, braucht einen Schlüssel", "Sofort, kostenlos, nur übliche Formulierungen"]) == MODEL
+    reader = RULES
+    if with_model:
+        model_name = model_choice(model_box.selectbox, "Sprachmodell", next(iter(MODELS)))
+        custom_model = model_box.text_input(
+            "Anderes Modell (optional)",
+            placeholder="groq/openai/gpt-oss-20b",
+            help=f"Format: anbieter/modell-id, Anbieter: {', '.join(PROVIDERS)}. Hat Vorrang vor der Auswahl oben.",
+        )
+        reader = custom_model.strip() or MODELS[model_name]
+        connect_panel([provider_of(reader)])
     if case == OWN:
+        chain = st.session_state.get("kette", [])
+        if chain:
+            st.button(f"Zurück zur {len(chain)}. Änderung", on_click=step_back, icon=":material/undo:", help="Holt Gesetz, Änderungsgesetz und Ergebnis von davor zurück.")
         left, right = st.columns(2)
         with left:
             law = text_field("Bisheriger Gesetzestext", "gesetz", placeholder="Nachweisgesetz\n\n§ 1 Anwendungsbereich\nDieses Gesetz gilt für …")
         with right:
             amendments = text_field("Änderungsgesetz", "änderung", placeholder="§ 2 wird wie folgt geändert:\n1. In Satz 1 wird das Wort „schriftlich“ durch …")
-            articles = split_articles(amendments)
-            if len(articles) > 1:
-                # Ein Mantelgesetz ändert viele Gesetze, eingearbeitet werden darf nur der passende Artikel.
-                stem = law_name(law)[:-2].lower()
-                match = next((n for n, (title, _) in enumerate(articles) if stem and stem in title.lower()), None)
-                chosen = st.selectbox("Welcher Artikel ändert dieses Gesetz?", articles, index=match, format_func=lambda a: a[0], placeholder="Artikel wählen")
-                amendments = chosen[1] if chosen else ""
         expected = ""
     else:
         data = load(case)
         law, amendments, expected = data["law"], data["changes"], data["expected"]
+    amendments, status = choose_changes(law, amendments) if law.strip() else (amendments, [])
     left, right = st.columns(2)
     if law.strip():
         with left.expander("Bisheriges Gesetz ansehen"):
-            sections = sections_of(law)
-            st.html(tree.render(sections, sections) if sections else "In diesem Text wurden keine Paragraphen gefunden.")
+            try:
+                sections = sections_of(law)
+                st.html(tree.render(sections, sections))
+            except ValueError as e:
+                st.write(str(e))
     if amendments.strip():
         with right.expander("Änderungsgesetz ansehen"):
             st.html(tree.render_amendment(amendments))
     elif case != OWN:
         right.info("Dieser Datensatz enthält kein Änderungsgesetz.")
-    state = {"text": law, "original": law, "amendments": amendments, "instructions": [], "sections": [], "problems": []}
+    if law.strip() and amendments.strip() and (warning := foreign(law, amendments)):
+        st.warning(warning)
     ready = law.strip() and amendments.strip()
     started = st.button("Änderungen einarbeiten", type="primary")
     if started and not ready:
         st.warning("Es fehlt noch der Gesetzestext oder das Änderungsgesetz.")
-    source = (law, amendments, model_id)
-
+    source = (law, amendments, reader)
     slot = st.empty()
-    if law.strip():
-        export_box(case.removeprefix(SAVED) if case != OWN else law_name(law), law, amendments, expected)
+    paused = st.session_state.get("lauf")
+    if paused and paused["source"] == source and not started:
+        with slot.container():
+            waiting = paused["state"]["parts"]
+            st.error(f"Der Lauf mit {reader} ist stehen geblieben{': ' + paused['error'] if paused['error'] else '.'}")
+            st.caption(f"Eingearbeitet sind {len(paused['state']['done'])} Befehle, noch nicht gelesen {len(waiting)} {'Abschnitt' if len(waiting) == 1 else 'Abschnitte'}.")
+            started = st.button("Dort fortsetzen")
+        state = paused["state"]
+    else:
+        state = {"text": law, "original": law, "amendments": amendments}
     if started and ready:
         try:
-            run(slot, state, model_id)
-            st.rerun()
+            run(slot, state, source)
         except Exception as e:
-            st.error(f"Lauf mit {model_id} abgebrochen: {explain(e)}")
+            if "lauf" in st.session_state:
+                st.session_state["lauf"]["error"] = explain(e)
+            else:
+                st.error(f"Lauf mit {reader} abgebrochen: {explain(e)}")
+                return
+        st.rerun()
     result = st.session_state.get("result")
     # Ein Ergebnis bleibt stehen, bis sich eine Eingabe ändert.
-    if result and result["source"] == source and not started:
-        show_result(slot, result)
+    result = result if result and result["source"] == source else None
+    if result:
+        with slot.container():
+            show_result(result, case, status)
+    if law.strip():
+        # Bei den Demos ist die amtliche neue Fassung bekannt, sonst ist es das Ergebnis.
+        new = join_law(law_name(law), result["sections"]) if result and case not in CASES else expected
+        export_box(case.removeprefix(SAVED) if case != OWN else law_name(law), law, amendments, new)
 
 
-def run(slot, state, model_id):
-    config = model_config(model_id)
-    source = (state["original"], state["amendments"], model_id)
-    st.session_state.pop("result", None)
-    result = {"source": source, "model": model_id, "instructions": None, "old": [], "sections": [], "problems": [], "open": 0, "done": False}
-    with slot.container():
-        st.info("Das Sprachmodell liest das Änderungsgesetz …")
-    for event in app.stream(state, config=config):
-        key, values = next(iter(event.items()))
-        if key == "init":
-            continue
-        if result["instructions"] is None:
-            result["instructions"] = values["instructions"]
-        result["open"] = len(values["instructions"])
-        result["problems"] = values.get("problems", [])
-        result["sections"] = values.get("sections", [])
-        result["old"] = result["old"] or result["sections"]
-        show_result(slot, result)
-    st.session_state["result"] = result | {"done": True}
+def run(slot, state, source):
+    """Arbeitet ein und legt das Ergebnis ab. Der Stand nach jedem Schritt bleibt liegen, falls der Lauf abbricht."""
+    law, _, reader = source
+    for name in ("result", "bearbeiten"):
+        st.session_state.pop(name, None)
+    if reader == RULES:
+        done = merge(state)
+    else:
+        config = model_config(reader)
+        old, total = sections_of(law), 0
+        with slot.container():
+            st.info("Das Sprachmodell liest das Änderungsgesetz …")
+        for event in app.stream(state, config=config):
+            done = state = {**state, **next(iter(event.values()))}  # Ein Schritt meldet nur, was er geändert hat.
+            st.session_state["lauf"] = {"source": source, "state": done, "error": ""}
+            total = total or len(parts(done["amendments"]))
+            if done.get("sections"):
+                with slot.container():
+                    left = len(done["parts"])
+                    st.progress(1 - left / max(total, 1), f"{total - left} von {total} Abschnitten gelesen, {len(done['done'])} {'Änderung' if len(done['done']) == 1 else 'Änderungen'} bearbeitet …")
+                    st.html(tree.render(old, done["sections"]))
+        st.session_state.pop("lauf", None)
+    st.session_state["result"] = {
+        "source": source, "old": sections_of(law), "sections": done["sections"], "steps": done["done"], "read": done["done"], "problems": done["problems"], "first": done["problems"],
+        "notes": [p for p in done["problems"] if p.startswith(("Übersehen", "Bitte prüfen, nicht alle"))], "found": done.get("found")}
+
+
+# Nachbearbeiten: Die Befehle werden geändert, das Ergebnis entsteht jedes Mal von vorn aus dem alten Gesetz.
+
+def revise(steps):
+    result = st.session_state["result"]
+    law, amendments, reader = result["source"]
+    done = replay(law, amendments, steps, result["found"], result["notes"], second=reader != RULES)
+    result |= {"steps": done["done"], "sections": done["sections"], "problems": done["problems"]}
+    st.session_state.pop("bearbeiten", None)  # Die Nummern der Befehle können sich verschoben haben.
+
+
+def accept(n, accepted):
+    steps = list(st.session_state["result"]["steps"])
+    steps[n] = steps[n]._replace(accepted=accepted)
+    revise(steps)
+
+
+def remove(n):
+    """Nur für selbst ergänzte Befehle, die noch leer sind"""
+    steps = list(st.session_state["result"]["steps"])
+    del steps[n]
+    revise(steps)
+
+
+def save_command(n, prefix):
+    """Übernimmt das Formular, danach zählt der Befehl als von Hand geändert."""
+    value = lambda field: st.session_state[f"{prefix}-{field}"]
+    steps = list(st.session_state["result"]["steps"])
+    fields = {field: value(field).strip() for field in ("paragraph", "selector", "oldvalue", "newvalue", "title")}
+    steps[n] = steps[n]._replace(instruction=Instruction(law="", operation=value("operation"), each=value("each"), **fields), accepted=True, origin="Hand")
+    revise(steps)
+
+
+def add_command():
+    result = st.session_state["result"]
+    revise([*result["steps"], Step(None, unread=NEW_COMMAND, origin="Hand")])
+    st.session_state["hinweis"] = "Der neue Befehl steht oben unter „Noch offen“."
+
+
+def undo_edits():
+    result = st.session_state["result"]
+    result |= {"steps": result["read"]}
+    revise(result["read"])
+    result["problems"] = result["first"]
+
+
+def command_title(step):
+    inst = step.instruction
+    return f"{OPERATIONS[inst.operation]}: {inst.paragraph} {inst.selector}".strip() if inst else step.unread.removeprefix("keine Regel passt: ")
+
+
+def command_words(inst):
+    """Was der Befehl ändert, in wenigen Wörtern"""
+    old, new = (f"„{flat[:45].rstrip()}{' …' * (len(flat) > 45)}“" if (flat := " ".join(text.split())) else "" for text in (inst.oldvalue, inst.newvalue or inst.title))
+    return f"{old} → {new}" if old and new and inst.operation == "change" else old if inst.operation == "drop" else new
+
+
+def command_form(n, step):
+    """Alle Angaben eines Befehls zum Ändern. Was hier steht, arbeitet nur noch Code ein."""
+    mention = re.search(r"(?:§|\bArt(?:ikel|\.)?)\s*\d+[a-z]?|\b(?:Anlage|Anhang)(?:\s+\d+)?", step.unread)
+    inst = step.instruction or Instruction(law="", paragraph=mention[0] if mention else "", operation="change")
+    # Der Inhalt im Schlüssel sorgt dafür, dass nach einer Änderung keine alten Eingaben stehen bleiben.
+    prefix = f"befehl-{n}-{hash((inst.model_dump_json(), step.unread))}"
+    with st.form(prefix, border=False):
+        kind, paragraph, place = st.columns([1, 1, 2])
+        kind.selectbox("Was geschieht?", list(OPERATIONS), list(OPERATIONS).index(inst.operation), format_func=OPERATIONS.get, key=f"{prefix}-operation")
+        paragraph.text_input("Paragraph oder Artikel", inst.paragraph, key=f"{prefix}-paragraph", placeholder="§ 2")
+        place.text_input("Stelle", inst.selector, key=f"{prefix}-selector", placeholder="Absatz 1 Satz 2",
+                         help="Zum Beispiel „Absatz 1 Satz 2“, „Absatz 1 Nummer 3“, „nach Absatz 2 Satz 1“ oder „am Ende von Absatz 3“. Leer für den ganzen Paragraphen.")
+        left, right = st.columns(2)
+        left.text_area("Bisherige Wörter", inst.oldvalue, key=f"{prefix}-oldvalue", help="Was ersetzt oder gestrichen wird oder wonach eingefügt wird. Leer, wenn die ganze Stelle gemeint ist.")
+        right.text_area("Neuer Text", inst.newvalue, key=f"{prefix}-newvalue", help="Leer beim Streichen.")
+        left.text_input("Neue Überschrift (optional)", inst.title, key=f"{prefix}-title")
+        right.checkbox("Jeweils, an allen genannten Stellen", inst.each, key=f"{prefix}-each")
+        st.form_submit_button("Befehl einarbeiten", type="primary", on_click=save_command, args=(n, prefix))
+
+
+def command_box(n, step, opened=False):
+    """Ein Befehl mit Wortlaut, Meldungen und Bedienung"""
+    state = "nicht übernommen" if not step.accepted else "offen" if step.open else "bitte prüfen" if step.problems else "von Hand" if step.origin == "Hand" else ""
+    title = " ".join(command_title(step).split())
+    if step.instruction and (words := command_words(step.instruction)):
+        title += f" · {words}"
+    title = re.sub(r"([\\`*_\[\]$:~])", r"\\\1", title[:150] + " …" * (len(title) > 150))
+    with st.expander(f"{title} · **{state}**" if state else title, expanded=opened):
+        if step.part:
+            st.caption(f"Aus {step.part}")
+        inst, editing = step.instruction, step.open or st.session_state.get("bearbeiten") == n
+        for problem in step.problems:
+            # Welcher Befehl gemeint ist, steht schon in der Kopfzeile.
+            reason = re.sub(r"^(?:Nicht eingearbeitet|Bitte prüfen), " + (r"[^:]*: " if inst else ""), "", problem)
+            if reason != NEW_COMMAND:
+                st.write(reason[:1].upper() + reason[1:])
+        if inst and not editing:
+            st.html('<div class="law brief">' + "".join(f"<div><b>{label}:</b> {markup([(kind, text)])}</div>" for label, text, kind in (
+                ("Nach" if inst.operation == "insert" else "Bisher", inst.oldvalue, None if inst.operation == "insert" else "del"),
+                ("Überschrift", inst.title, "ins"), ("Neu", inst.newvalue, "ins"),
+            ) if text) + "</div>")
+        if editing:
+            key = paragraph_key(inst.paragraph if inst else step.unread)
+            if section := next((s for s in st.session_state["result"]["sections"] if paragraph_key(s.identifier) == key), None):
+                st.caption(f"So lautet {section.identifier} im Moment:")
+                st.html(f'<div class="law brief now">{lines([(None, section.content)])}</div>')
+            command_form(n, step)
+        left, right, _ = st.columns([1, 1, 2])
+        if step.unread == NEW_COMMAND:
+            left.button("Entfernen", key=f"weg-{n}", on_click=remove, args=(n,), use_container_width=True)
+        elif step.accepted:
+            left.button("Nicht übernehmen", key=f"ab-{n}", on_click=accept, args=(n, False), use_container_width=True)
+        else:
+            left.button("Doch übernehmen", key=f"an-{n}", on_click=accept, args=(n, True), use_container_width=True)
+        if not step.open and step.accepted:
+            right.button("Abbrechen" if editing else "Bearbeiten", key=f"ändern-{n}", use_container_width=True,
+                         on_click=lambda: st.session_state.update(bearbeiten=None if editing else n))
+
+
+# Mit dem Ergebnis weiterarbeiten
+
+def set_texts(law, changes):
+    texts = st.session_state.setdefault("texts", {})
+    for name, label, text in (("gesetz", "Bisheriger Gesetzestext", law), ("änderung", "Änderungsgesetz", changes)):
+        texts[name] = st.session_state[f"feld-{label}-{name}"] = text
+
+
+def go_on():
+    """Die neue Fassung wird zum bisherigen Gesetz für die nächste Änderung."""
+    result = st.session_state.pop("result")
+    law = result["source"][0]
+    texts = st.session_state.setdefault("texts", {})
+    st.session_state.setdefault("kette", []).append({"result": result, "auswahl": st.session_state["auswahl"], "texte": (texts.get("gesetz", ""), texts.get("änderung", ""))})
+    set_texts(join_law(law_name(law), result["sections"]), "")
+    st.session_state["wechsel"], st.session_state["hinweis"] = OWN, "Die neue Fassung steht jetzt links. Rechts das nächste Änderungsgesetz einfügen."
+
+
+def step_back():
+    before = st.session_state["kette"].pop()
+    st.session_state.pop("bearbeiten", None)
+    set_texts(*before["texte"])
+    st.session_state["result"], st.session_state["wechsel"] = before["result"], before["auswahl"]
+
+
+@st.cache_data(show_spinner=False, max_entries=20)
+def synopsis_file(kind, name, old, new, notes, only_changed):
+    sections = [[LawSection(**dict(fields)) for fields in side] for side in (old, new)]
+    return getattr(synopsis, kind)(name, *sections, notes, only_changed)
+
+
+def synopsis_box(place, name, old, new, notes=()):
+    with place.popover("Synopse herunterladen", icon=":material/table_chart:", use_container_width=True):
+        only = st.toggle("Nur geänderte Paragraphen", True, key="synopse-umfang")
+        plain = [tuple(tuple(s.model_dump().items()) for s in side) for side in (old, new)]
+        for label, kind, ending in (("Word", "word", ".docx"), ("PDF", "pdf", ".pdf")):
+            st.download_button(f"Als {label}-Datei", synopsis_file(kind, name, *plain, tuple(notes), only), filename(name, f"_Synopse{ending}"), use_container_width=True)
 
 
 def cross_check_box(result):
     """Womit die Regeln nicht einverstanden sind, im Wortlaut, und was sie nicht prüfen konnten"""
-    law, amendments, _ = result["source"]
+    law, amendments, reader = result["source"]
+    if reader == RULES:
+        st.info("**Ohne Gegenprobe.** Gelesen haben nur die festen Regeln, eine zweite Lesung zur Kontrolle gibt es dann nicht. Bitte das Ergebnis mit dem Änderungsgesetz vergleichen.")
+        return
     try:
         differences, unchecked = second_opinion(law, amendments, result["sections"])
     except Exception:
@@ -259,49 +488,51 @@ def cross_check_box(result):
         st.caption("Die Gegenprobe mit festen Regeln kommt zum selben Ergebnis.")
 
 
-def show_result(slot, result):
-    """Zwischenstand (ohne Bedienelemente) oder fertiges Ergebnis"""
-    instructions, done = result["instructions"], result["done"]
-    with slot.container():
-        if not instructions:
-            st.warning("Im Änderungsgesetz wurde keine Änderung gefunden. Der Gesetzestext bleibt, wie er ist.")
-            for problem in result["problems"]:
-                st.warning(problem)
-            if done:
-                cross_check_box(result)
-            return
-        failed = sum(problem.startswith("Nicht eingearbeitet") for problem in result["problems"])
-        total = f"{len(instructions)} {'Änderung' if len(instructions) == 1 else 'Änderungen'}"
-        if not done:
-            st.progress(1 - result["open"] / len(instructions), f"{total}, davon {result['open']} offen …")
-        elif failed:
-            st.warning(f"{total}, davon {failed} nicht eingearbeitet")
-        else:
-            st.success(f"{total} eingearbeitet")
-        for problem in result["problems"]:
+def show_result(result, case, status):
+    steps, (law, amendments, reader) = result["steps"], result["source"]
+    waiting = [(n, step) for n, step in enumerate(steps) if step.open]
+    refused = [step for step in steps if not step.accepted]
+    if not steps:
+        st.warning("Im Änderungsgesetz wurde keine Änderung gefunden. Der Gesetzestext bleibt, wie er ist.")
+    else:
+        text = f"{len(steps) - len(waiting) - len(refused)} von {len(steps)} {'Änderung' if len(steps) == 1 else 'Änderungen'} eingearbeitet"
+        text += f", {len(waiting)} offen" * bool(waiting) + f", {len(refused)} nicht übernommen" * bool(refused)
+        (st.warning if waiting else st.success)(text)
+    for problem in result["problems"]:
+        if not problem.startswith("Nicht eingearbeitet"):
             st.warning(problem)
-        if not done:
-            st.html(tree.render(result["old"], result["sections"]))
-            return
-        cross_check_box(result)
-        law_tab, command_tab = st.tabs(["Gesetzestext", f"Änderungsbefehle ({len(instructions)})"])
-        with law_tab:
-            compare(result["old"], result["sections"], result["problems"])
-            name = law_name(result["source"][0])
-            st.download_button("Neue Fassung speichern", join_law(name, result["sections"]),
-                               filename(name, "_neue_Fassung.txt"))
-            missing = f"**Nicht eingearbeitete Änderungen ({failed}) fehlen in der Datei.** " if failed else ""
-            st.caption(missing + "Enthalten sind Name, Gliederung und Paragraphen, nicht aber Vorspann und Inhaltsübersicht.")
-        with command_tab:
-            st.caption(f"Gelesen von {result['model']}")
-            for item in instructions:
-                with st.expander(f"{OPERATIONS[item.operation]}: {item.paragraph} {item.selector}"):
-                    for label, text, kind in (
-                        ("Nach" if item.operation == "insert" else "Bisher", item.oldvalue, None if item.operation == "insert" else "del"),
-                        ("Überschrift", item.title, "ins"), ("Neu", item.newvalue, "ins"),
-                    ):
-                        if text:
-                            st.html(f'<div class="law one"><b>{label}:</b> {markup([(kind, text)])}</div>')
+    if waiting:
+        st.write("#### Noch offen")
+        st.caption("Diese Befehle ließen sich nicht eindeutig einarbeiten. Angaben ergänzen und einarbeiten, oder bewusst nicht übernehmen.")
+        for number, (n, step) in enumerate(waiting):
+            command_box(n, step, opened=number == 0 or step.unread == NEW_COMMAND)
+    cross_check_box(result)
+    law_tab, command_tab = st.tabs(["Gesetzestext", f"Änderungsbefehle ({len(steps)})"])
+    name = law_name(law)
+    with law_tab:
+        mentions = [step.instruction.paragraph if step.instruction else step.unread for _, step in waiting]
+        compare(result["old"], result["sections"], Counter(paragraph_key(m) for m in mentions))
+        left, middle, right = st.columns(3)
+        left.download_button("Neue Fassung speichern", join_law(name, result["sections"]), filename(name, "_neue_Fassung.txt"), icon=":material/download:", use_container_width=True)
+        titles = [" ".join(title.split()) for title, _ in split_articles(amendments)]
+        synopsis_box(middle, name, result["old"], result["sections"], [
+            f"Geändert durch {'; '.join(titles)}." if titles else "", *status,
+            *(f"Achtung, nicht eingearbeitet: {command_title(step)}" for _, step in waiting), *(f"Bewusst nicht übernommen: {command_title(step)}" for step in refused)])
+        with right:
+            here = st.session_state.get("texts", {}).get("gesetz", "")
+            st.button("Nächste Änderung einarbeiten", on_click=go_on, icon=":material/arrow_forward:", use_container_width=True,
+                      help="Die neue Fassung wird zum bisherigen Gesetz." + (" Der Text unter „Eigener Text“ wird ersetzt, „Zurück“ holt ihn wieder." if case != OWN and here.strip() else ""))
+        missing = f"**{len(waiting)} offene {'Änderung fehlt' if len(waiting) == 1 else 'Änderungen fehlen'} in der neuen Fassung.** " if waiting else ""
+        st.caption(missing + "Enthalten sind Name, Gliederung, Paragraphen und Anlagen, nicht aber Vorspann und Inhaltsübersicht.")
+    with command_tab:
+        st.caption(f"Gelesen von {'festen Regeln' if reader == RULES else reader}")
+        for n, step in enumerate(steps):
+            if not step.open:
+                command_box(n, step, opened=st.session_state.get("bearbeiten") == n)
+        left, right, _ = st.columns([1, 1, 1])
+        left.button("Befehl ergänzen", on_click=add_command, icon=":material/add:", use_container_width=True)
+        if [s[:1] + s[4:] for s in steps] != [s[:1] + s[4:] for s in result["read"]]:
+            right.button("Alle Eingriffe zurücknehmen", on_click=undo_edits, icon=":material/undo:", use_container_width=True)
 
 
 def draft_view(case):
@@ -349,7 +580,9 @@ def draft_view(case):
     tree_tab.html(tree.render_amendment(result.text))
     text_tab.code(result.text, language=None, wrap_lines=True)
     st.caption("Angaben in eckigen Klammern ergänzen: Artikelnummer, Datum, Fundstelle und letzte Änderung des Gesetzes.")
-    st.download_button("Als Textdatei speichern", result.text, "aenderungsgesetz.txt")
+    left, right, _ = st.columns(3)
+    left.download_button("Als Textdatei speichern", result.text, "aenderungsgesetz.txt", icon=":material/download:", use_container_width=True)
+    synopsis_box(right, title.strip(), result.old, result.new)
     export_box(title.strip(), old, result.text, new)
     compare(result.old, result.new)
 

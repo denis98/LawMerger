@@ -1,4 +1,5 @@
 """Tests ohne API-Aufrufe: python -m unittest"""
+import datetime
 import html
 import io
 import json
@@ -19,6 +20,7 @@ from langchain_groq import ChatGroq
 
 from streamlit.testing.v1 import AppTest
 
+import amendment
 import benchmark
 import datasets
 import demo
@@ -27,6 +29,7 @@ import graph
 import lawtext
 import providers
 import rules
+import synopsis
 import tree
 import view
 
@@ -47,17 +50,18 @@ ORIGINAL = {"1": f"{ABSATZ_1}\n(2) Zweiter Absatz.", "2": "Einziger Satz."}
 
 
 def fake_run(instructions, locations=(), model_id="groq/x", finish="stop", amendments=None):
-    """Lässt den Graphen mit festen Antworten laufen; liefert Ergebnis und Aufrufe (Klasse, Modell)."""
+    """Lässt den Graphen mit festen Antworten laufen; liefert Ergebnis und Aufrufe (Klasse, Modell). Der erste Abschnitt bringt alle Befehle."""
     calls = []
-    answers = [json.dumps({"instructions": instructions})] + [json.dumps(l) for l in locations]
+    reading, locating = iter([{"instructions": instructions}]), iter(locations)
     if amendments is None:
         # Der Anfang folgt keiner Regel, damit die Gegenprobe zu diesen erfundenen Texten schweigt.
         amendments = "Testbefehle: " + " ".join(f"„{i.get(k)}“" for i in instructions for k in ("oldvalue", "newvalue", "title") if i.get(k))
 
     def generate(self, messages, *args, **kwargs):
         calls.append((type(self).__name__, self.model_name))
+        answer = next(locating) if "Du bestimmst Fundstellen" in messages[0].content else next(reading, {"instructions": []})
         return ChatResult(generations=[ChatGeneration(
-            message=AIMessage(answers[len(calls) - 1]), generation_info={"finish_reason": finish}
+            message=AIMessage(json.dumps(answer)), generation_info={"finish_reason": finish}
         )])
 
     keys = {"GROQ_API_KEY": "test", "DEEPINFRA_API_TOKEN": "test"}
@@ -94,6 +98,13 @@ class GraphTest(unittest.TestCase):
         result = self.check({"2": "Alles neu."}, instruction("change", "§ 2", newvalue="§ 2\nNeue Überschrift\nAlles neu."))
         self.assertEqual(result["sections"][1].title, "Neue Überschrift")
         self.assertEqual(self.check({}, instruction("change", "§ 2", title="Nur Titel"))["sections"][1].title, "Nur Titel")
+
+    def test_place_written_differently(self):
+        one = ORIGINAL["1"]
+        self.check({"2": "(1) Eins.\n(2) Neu.\n(3) Zwei."}, instruction("change", "§ 2", newvalue="(1) Eins.\n(2) Zwei."),
+                   instruction("insert", "§ 2", "nach Absatz 1", newvalue="(2) Neu."), instruction("change", "§ 2", "Nummer 2", oldvalue="(2)", newvalue="(3)"))
+        for old in ("", "Alt"):
+            self.check({"1": one.replace("Alt ist", "Alt neu ist")}, instruction("insert", selector="Absatz 1 Satz 1 nach dem Wort „Alt“", oldvalue=old, newvalue="neu"))
 
     def test_drop(self):
         one = ORIGINAL["1"]
@@ -673,6 +684,257 @@ class AppTestCase(unittest.TestCase):
         self.assertEqual((len(at.success), len(at.error), len(at.exception)), (1, 0, 0))
         at.sidebar.radio[0].set_value("Änderungsgesetz einarbeiten").run()
         self.assertEqual(at.text_area[0].value, LAW)
+
+
+MANTEL = """Artikel 1
+Änderung des Testgesetzes
+Das Testgesetz wird wie folgt geändert:
+1. In § 1 Absatz 1 Satz 1 wird das Wort „Alt“ durch das Wort „Neu“ ersetzt.
+2. In § 1 Absatz 2 wird das Wort „Fünfter“ durch das Wort „Sechster“ ersetzt.
+3. § 2 wird sinngemäß verschönert.
+Artikel 2
+Änderung des Nachweisgesetzes
+Das Nachweisgesetz wird wie folgt geändert:
+1. § 7 wird aufgehoben.
+Artikel 3
+Weitere Änderung des Testgesetzes
+In § 2 wird das Wort „Einziger“ durch das Wort „Letzter“ ersetzt.
+Artikel 4
+Inkrafttreten
+(1) Dieses Gesetz tritt am 1. Januar 2025 in Kraft.
+(2) Artikel 3 tritt am 1. Juli 2026 in Kraft.
+"""
+
+
+class SectionTest(unittest.TestCase):
+    """Das Änderungsgesetz geht Abschnitt für Abschnitt ans Modell."""
+
+    def test_nothing_gets_lost_when_dividing(self):
+        found = amendment.parts(MANTEL)
+        self.assertEqual([part.name for part in found][:4], ["Artikel 1 Nummer 1", "Artikel 1 Nummer 2", "Artikel 1 Nummer 3", "Artikel 2 Nummer 1"])
+        for part in found[:3]:
+            self.assertIn("Testgesetz", "".join(part.context))
+        self.assertEqual(rules.merge({"original": LAW, "amendments": amendment.join(found)})["sections"], rules.merge({"original": LAW, "amendments": MANTEL})["sections"])
+
+    def test_every_section_is_one_call_and_a_broken_run_continues(self):
+        amendments = "\n".join(MANTEL.splitlines()[:5])
+        first, second = instruction("change", selector="Absatz 1 Satz 1", oldvalue="Alt", newvalue="Neu"), instruction("change", selector="Absatz 2", oldvalue="Zweiter", newvalue="Sechster")
+        prompts, answers = [], [first, RuntimeError("Netz weg"), second]
+
+        def generate(self, messages, *args, **kwargs):
+            prompts.append(messages[-1].content)
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(json.dumps({"instructions": [answer]})), generation_info={"finish_reason": "stop"})])
+
+        with patch.dict(os.environ, {"GROQ_API_KEY": "test"}), patch.object(ChatGroq, "_generate", generate):
+            config, last = providers.model_config("groq/x"), None
+            with self.assertRaises(RuntimeError):
+                for event in graph.app.stream({"original": LAW, "amendments": amendments}, config=config):
+                    last = next(iter(event.values()))
+            self.assertEqual((len(last["done"]), len(last["parts"])), (1, 1))
+            result = graph.app.invoke(last, config=config)
+        self.assertEqual(len(prompts), 3)
+        self.assertNotIn("Fünfter", prompts[0])
+        self.assertNotIn("„Alt“", prompts[2])
+        self.assertEqual(result["sections"][0].content, ORIGINAL["1"].replace("Alt ist", "Neu ist").replace("Zweiter", "Sechster"))
+
+    def test_minute_limit_is_awaited_but_not_the_daily_one(self):
+        class Limit(Exception):
+            status_code = 429
+
+        for text, sleeps in (("Please try again in 2.5s", 1), ("Please try again in 20m3s", 0), ("insufficient_quota", 0)):
+            with patch.dict(os.environ, {"GROQ_API_KEY": "test"}), patch.object(ChatGroq, "invoke", side_effect=[Limit(text), "gut"]), patch("time.sleep") as sleep:
+                if sleeps:
+                    self.assertEqual(providers.ask("x", providers.model_config("groq/x")), "gut")
+                else:
+                    self.assertRaises(Limit, providers.ask, "x", providers.model_config("groq/x"))
+                self.assertEqual(sleep.call_count, sleeps)
+
+    def test_law_of_the_amendment(self):
+        self.assertEqual([amendment.fits(LAW, text) for _, text in lawtext.split_articles(MANTEL)], [True, False, True])
+        self.assertIn("Nachweisgesetz", amendment.foreign(LAW, lawtext.split_articles(MANTEL)[1][1]))
+        self.assertEqual(amendment.foreign(LAW, lawtext.split_articles(MANTEL)[0][1]), "")
+
+    def test_version_of_a_day(self):
+        force = amendment.in_force(MANTEL)
+        self.assertEqual([day.isoformat() for day in sorted(force.dates)], ["2025-01-01", "2026-07-01"])
+        text, later = amendment.as_of(MANTEL, force, min(force.dates))
+        self.assertNotIn("Letzter", text)
+        self.assertIn("„Neu“", text)
+        self.assertEqual([part.name for _, part in later], ["Artikel 3"])
+
+
+GG = """Grundgesetz für die Bundesrepublik Deutschland
+
+I.
+Die Grundrechte
+
+Art 1
+(1) Die Würde des Menschen ist unantastbar. Artikel 2 gilt.
+(2) Zwei.
+
+Art 2
+(1) Jeder hat Rechte.
+
+II.
+Der Bund
+
+Art 20
+Der Bund ist ein Bundesstaat.
+
+Anlage 1 (zu Artikel 20)
+Text der Anlage
+"""
+
+
+class ArticleTest(unittest.TestCase):
+    """Gesetze, die Artikel statt Paragraphen zählen"""
+    CHANGES = """Das Grundgesetz für die Bundesrepublik Deutschland wird wie folgt geändert:
+1. In Artikel 1 Absatz 1 Satz 1 wird das Wort „unantastbar“ durch das Wort „heilig“ ersetzt.
+2. Dem Artikel 2 wird folgender Absatz 2 angefügt:
+„(2) Neu nach Artikel 5.“
+3. Nach Artikel 2 wird folgender Artikel 2a eingefügt:
+„Artikel 2a
+(1) Beh.“
+4. Artikel 20 wird aufgehoben."""
+    RESULT = {"Art 1": "(1) Die Würde des Menschen ist heilig. Artikel 2 gilt.\n(2) Zwei.", "Art 2": "(1) Jeder hat Rechte.\n(2) Neu nach Artikel 5.",
+              "Art 2a": "(1) Beh.", "Art 20": "(weggefallen)", "Anlage 1": "Text der Anlage"}
+
+    def test_rules_and_draft_round_trip(self):
+        done = rules.merge({"original": GG, "amendments": self.CHANGES})
+        self.assertEqual(({s.identifier: s.content for s in done["sections"]}, done["problems"]), (self.RESULT, []))
+        self.assertEqual(done["sections"][-3].identifier, "Art 2a")
+        again = draft.draft(GG, lawtext.join_law("Grundgesetz für die Bundesrepublik Deutschland", done["sections"]), draft.law_name(GG))
+        self.assertIn("Artikel 2a", again.text)
+        self.assertEqual(again.failed, [])
+        self.assertEqual({s.identifier: s.content for s in rules.merge({"original": GG, "amendments": again.text})["sections"]}, self.RESULT)
+
+    def test_model_commands(self):
+        steps = [graph.Step(graph.Instruction(**instruction("change", "Artikel 1", "Absatz 1 Satz 1", oldvalue="unantastbar", newvalue="heilig"))),
+                 graph.Step(graph.Instruction(**instruction("insert", "Artikel 2a", newvalue="Artikel 2a\n(1) Beh."))),
+                 graph.Step(graph.Instruction(**instruction("drop", "Artikel 20")))]
+        done = graph.replay(GG, self.CHANGES, steps)
+        self.assertEqual(({s.identifier: s.content for s in done["sections"]}, done["problems"]), ({**self.RESULT, "Art 2": "(1) Jeder hat Rechte."}, []))
+
+    def test_paragraph_inside_an_article_is_never_guessed(self):
+        done = rules.merge({"original": GG, "amendments": "In Artikel 1 § 5 Absatz 1 wird das Wort „Menschen“ gestrichen."})
+        self.assertEqual((done["sections"][0].content, len(done["problems"])), (graph.parse_original_law({"original": GG})["sections"][0].content, 1))
+
+    def test_annex_survives_changes_of_the_last_paragraph(self):
+        law = "§ 1 Eins\nText.\n\n§ 2 Dauer\nZwei Jahre.\n\nAnlage (zu § 2)\nTabelle\n"
+        for change in ("§ 2 wird aufgehoben.", "§ 2 wird wie folgt gefasst:\n„§ 2\nDauer\nDrei Jahre.“"):
+            sections = rules.merge({"original": law, "amendments": change})["sections"]
+            self.assertEqual((sections[-1].content, len(sections)), ("Tabelle", 3))
+        self.assertEqual(sections[1].title, "Dauer")
+
+
+class ReplayTest(unittest.TestCase):
+    """Nachbearbeiten: ablehnen, berichtigen, ergänzen"""
+
+    def test_reject_correct_and_add(self):
+        steps = rules.merge({"original": LAW, "amendments": MANTEL.split("Artikel 2\n")[0]})["done"]
+        self.assertEqual([step.open for step in steps], [False, True, True])
+        hand = lambda *args, **values: graph.Step(graph.Instruction(**instruction(*args, **values)), origin="Hand")
+        steps = [steps[0]._replace(accepted=False), hand("change", selector="Absatz 2", oldvalue="Zweiter", newvalue="Frei erfunden"), steps[2]._replace(accepted=False),
+                 hand("insert", "§ 1a", title="Neu", newvalue="Mein Text.")]
+        done = graph.replay(LAW, MANTEL, steps, second=True)
+        self.assertEqual([(s.identifier, s.title) for s in done["sections"]], [("§ 1", "Eins"), ("§ 1a", "Neu"), ("§ 2", "Zwei")])
+        self.assertEqual(done["sections"][0].content, ORIGINAL["1"].replace("Zweiter", "Frei erfunden"))
+        # Was ein Mensch entschieden hat, stellt die Gegenprobe nicht wieder infrage.
+        self.assertFalse([p for p in done["problems"] if "§ 1" in p], done["problems"])
+
+    def test_impossible_input_by_hand_stays_open(self):
+        for values in ({"selector": "Absatz 9", "newvalue": "x"}, {"selector": "((", "oldvalue": "(", "newvalue": "["}, {"paragraph": "", "newvalue": "x"}, {"paragraph": "§ 99", "newvalue": "x"}):
+            done = graph.replay(LAW, "", [graph.Step(graph.Instruction(**instruction("change", **values)), origin="Hand")])
+            self.assertTrue(done["done"][0].open, values)
+            self.assertEqual([s.content for s in done["sections"]], list(ORIGINAL.values()))
+
+
+class SynopsisTest(unittest.TestCase):
+    def test_word_and_pdf_hold_both_versions(self):
+        import docx
+        old, new = draft.sections_of(LAW), rules.merge({"original": LAW, "amendments": MANTEL})["sections"]
+        document = docx.Document(io.BytesIO(synopsis.word("Testgesetz", old, new, ["Achtung"])))
+        rows = [[cell.text for cell in row.cells] for row in document.tables[0].rows]
+        self.assertEqual(rows[0], [synopsis.OLD, synopsis.NEW])
+        self.assertTrue(any("Alt ist gut" in left and "Neu ist gut" in right for left, right in rows))
+        struck = {run.text: (run.font.strike, run.font.underline) for row in document.tables[0].rows for cell in row.cells for p in cell.paragraphs for run in p.runs}
+        self.assertEqual((struck["Alt"], struck["Neu"]), ((True, False), (False, True)))
+        self.assertIn("Achtung", [p.text for p in document.paragraphs])
+        self.assertTrue(synopsis.pdf("Testgesetz", old, new).startswith(b"%PDF"))
+
+    def test_only_changed_and_long_paragraphs(self):
+        one = draft.sections_of(LAW)
+        self.assertEqual(list(synopsis.table(one, one)), [])
+        self.assertEqual(sum(row[0] == "head" for row in synopsis.table(one, one, only_changed=False)), 2)
+        long = [s.model_copy(update={"content": "Ein sehr langer Satz ohne Ende. " * 250}) for s in one[:1]]
+        self.assertTrue(synopsis.pdf("Lang", one, long).startswith(b"%PDF"))
+
+
+class MergeViewTest(unittest.TestCase):
+    """Der ganze Weg in der Oberfläche, mit festen Regeln und deshalb ohne Schlüssel"""
+
+    def start(self, amendments):
+        at = AppTest.from_file("app.py", default_timeout=20).run()
+        at.sidebar.selectbox[0].select("Eigener Text").run()
+        next(r for r in at.sidebar.radio if r.label.startswith("Wer liest")).set_value("Feste Regeln").run()
+        at.text_area[0].input(LAW)
+        return at.text_area[1].input(amendments).run()
+
+    def click(self, at, label):
+        next(b for b in at.button if b.label == label).click().run()
+        self.assertEqual(len(at.exception), 0)
+        return [s.content for s in at.session_state["result"]["sections"]] if "result" in at.session_state else None
+
+    def test_merge_correct_reject_and_continue(self):
+        at = self.start(MANTEL)
+        self.assertEqual([title.split(" ·")[0] for title, _ in at.multiselect[0].value], ["Artikel 1", "Artikel 3"])
+        one, two = ORIGINAL["1"].replace("Alt ist", "Neu ist"), "Letzter Satz."
+        self.assertEqual(self.click(at, "Änderungen einarbeiten"), [one, two])
+        self.assertIn("2 von 4 Änderungen eingearbeitet, 2 offen", at.warning[0].value)
+        next(a for a in at.text_area if a.label == "Bisherige Wörter").input("Zweiter")
+        fixed = one.replace("Zweiter", "Sechster")
+        self.assertEqual(self.click(at, "Befehl einarbeiten"), [fixed, two])
+        self.click(at, "Nicht übernehmen")
+        self.assertIn("3 von 4 Änderungen eingearbeitet, 1 nicht übernommen", at.success[0].value)
+        self.assertEqual(self.click(at, "Alle Eingriffe zurücknehmen"), [one, two])
+        self.assertIsNone(self.click(at, "Nächste Änderung einarbeiten"))
+        self.assertIn("Neu ist gut", at.text_area[0].value)
+        self.assertEqual(at.text_area[1].value, "")
+        self.assertEqual(self.click(at, "Zurück zur 1. Änderung"), [one, two])
+        self.assertEqual([area.value for area in at.text_area[:2]], [LAW, MANTEL])
+
+    def test_broken_model_run_continues_in_the_app(self):
+        first, second = instruction("change", selector="Absatz 1 Satz 1", oldvalue="Alt", newvalue="Neu"), instruction("change", selector="Absatz 2", oldvalue="Zweiter", newvalue="Sechster")
+        answers = [first, RuntimeError("Netz weg"), second]
+
+        def generate(self, messages, *args, **kwargs):
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(json.dumps({"instructions": [answer]})), generation_info={"finish_reason": "stop"})])
+
+        with patch.dict(os.environ, {"GROQ_API_KEY": "test"}), patch.object(ChatGroq, "_generate", generate):
+            at = self.start("\n".join(MANTEL.splitlines()[:5]))
+            next(r for r in at.sidebar.radio if r.label.startswith("Wer liest")).set_value("Sprachmodell").run()
+            next(t for t in at.sidebar.text_input if t.label.startswith("Anderes Modell")).input("groq/x").run()
+            self.assertIsNone(self.click(at, "Änderungen einarbeiten"))
+            self.assertIn("Netz weg", at.error[0].value)
+            self.assertEqual(self.click(at, "Dort fortsetzen")[0], ORIGINAL["1"].replace("Alt ist", "Neu ist").replace("Zweiter", "Sechster"))
+        self.assertEqual((answers, len(at.error)), ([], 0))
+
+    def test_key_date(self):
+        at = self.start(MANTEL)
+        box = next(s for s in at.main.selectbox if s.label == "Fassung, die gilt ab")
+        box.set_value(datetime.date(2025, 1, 1)).run()
+        self.assertIn("Artikel 3 (ab 1. Juli 2026)", at.info[0].value)
+        self.assertEqual(self.click(at, "Änderungen einarbeiten")[1], ORIGINAL["2"])
+
+    def test_foreign_law_is_reported(self):
+        at = self.start(lawtext.split_articles(MANTEL)[1][1])
+        self.assertIn("Nachweisgesetz", " ".join(w.value for w in at.warning))
 
 
 class DemoTest(unittest.TestCase):

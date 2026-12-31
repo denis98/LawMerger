@@ -5,7 +5,7 @@ from itertools import groupby
 from typing import NamedTuple
 
 from draft import align, flat
-from lawtext import ENUM, LEVELS, MONTHS, QUOTE, items, order, paragraph_key, sentences, subsections, without_page_headers
+from lawtext import ENUM, LEVELS, QUOTE, SIGN, article_parts, commands, items, order, paragraph_key, sentences, subsections, without_page_headers
 from view import markup, merged
 
 CHANGED, ALL, NONE = "Geänderte", "Alles", "Nichts"
@@ -194,9 +194,8 @@ def render(old_sections, new_sections, expand=CHANGED, unresolved=None):
 
 # Das Änderungsgesetz als Baum: Artikel, Nummer, Buchstabe, Doppelbuchstabe, neuer Wortlaut
 
-DEPTHS = (*LEVELS, ("Dreifachbuchstabe", "(?:" + "|".join(c * 3 for c in "abcdefghijklmnopqrstuvwxyz") + r")\)"))
 NUMBER = r"(?:\d+[a-z]?|[a-z]{1,2})\b"
-UNIT = r"(?:Absatz|Absätze|Nummern?|Satz|Sätze|Buchstaben?|Doppelbuchstaben?|§§?)"
+UNIT = r"(?:Absatz|Absätze|Nummern?|Satz|Sätze|Buchstaben?|Doppelbuchstaben?|§§?|Artikel)"
 VERBS = (
     (r"\bersetzt\b", "changed", "ersetzt"),
     (r"\bgefasst\b", "changed", "neu gefasst"),
@@ -208,31 +207,14 @@ VERBS = (
 )
 
 
-def commands(text):
-    """Zeilen in Glieder zerlegt: [(Tiefe, Bezeichnung, Text)], Tiefe -1 ist der Einleitungssatz. Zitate bleiben ganz."""
-    quotes, result, position = [m.span() for m in re.finditer(QUOTE, text)], [(-1, "", "")], 0
-    for line in text.splitlines(keepends=True):
-        inside = any(start < position < end for start, end in quotes)
-        # "22. Dezember" am Zeilenanfang ist ein Datum.
-        found = None if inside else next(((depth, m) for depth, (_, pattern) in enumerate(DEPTHS)
-                                          if (m := re.match(rf"\s*({pattern})\s+(?!(?:{MONTHS})\b)", line))), None)
-        if found:
-            depth, m = found
-            result.append((depth, f"{DEPTHS[depth][0]} {m[1].strip(').')}", line[m.end():]))
-        else:
-            result[-1] = (*result[-1][:2], result[-1][2] + line)
-        position += len(line)
-    return result
-
-
 def unwrap(text):
     """Zeilenumbrüche der Druckfassung entfernen, die vor Gliedern und um Überschriften bleiben."""
     lines = [" ".join(line.split()) for line in text.splitlines() if line.strip()]
     result, heading = "", False
     for n, line in enumerate(lines):
-        paragraph = re.fullmatch(r"„?§\s*\d+[a-z]?", line)
+        paragraph = re.fullmatch(rf"„?{SIGN}\s*\d+[a-z]?", line)
         result += ("\n" if paragraph or heading or re.match(rf"{ENUM}\s", line) else " ") * bool(n) + line
-        heading = bool(paragraph) or heading and line[-1] not in ".,;:" and n > 0 and bool(re.fullmatch(r"„?§\s*\d+[a-z]?", lines[n - 1]))
+        heading = bool(paragraph) or heading and line[-1] not in ".,;:" and n > 0 and bool(re.fullmatch(rf"„?{SIGN}\s*\d+[a-z]?", lines[n - 1]))
     return result
 
 
@@ -293,7 +275,7 @@ def nest(entries, expand):
 def render_amendment(text, expand=ALL):
     """Mehrere Artikel sind zunächst zugeklappt."""
     text = without_page_headers(text)
-    parts = [part for part in re.split(r"^(?=[ \t]*Artikel[ \t]+(?:\d+[a-z]?|\[Nummer\])[ \t]*$)", text, flags=re.M) if part.strip()]
+    parts = article_parts(text)
     body = ""
     for part in parts:
         title = []

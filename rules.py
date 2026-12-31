@@ -2,10 +2,9 @@
 import re
 from difflib import SequenceMatcher
 
-from draft import EDITS, flat, no_model
-from graph import Instruction, parse_original_law, process
-from lawtext import PART, QUOTE, order, paragraph_key, without_page_headers
-from tree import commands
+from draft import flat
+from graph import Instruction, Step, parse_original_law, replay
+from lawtext import ARTICLE, PART, QUOTE, SIGN, TITLE, article_parts, commands, has_articles, order, paragraph_key, without_page_headers
 
 # „Nummer 5 Satz 1“ ist ein Satz in der Nummer, „Satz 1 Nummer 5“ eine Nummer im Satz.
 LEVELS = ("§", "Absatz", "Satz", "Nummer", "Buchstabe", "Doppelbuchstabe", "Innensatz")
@@ -93,14 +92,16 @@ def label(unit, key):
 
 
 class Reader:
-    def __init__(self):
-        self.instructions, self.unknown = [], []
+    """articles: Das Gesetz zählt Artikel statt Paragraphen. Intern heißt beides „§“."""
+
+    def __init__(self, articles=False):
+        self.sign, self.steps = "Artikel" if articles else "§", []
 
     def emit(self, operation, place, where=None, **values):
         if "§" not in place:
             raise Unknown
-        self.instructions.append(Instruction(
-            law="", paragraph=f"§ {place['§']}", operation=operation, selector=selector(place) if where is None else where, **values))
+        self.steps.append(Step(Instruction(
+            law="", paragraph=f"{self.sign} {place['§']}", operation=operation, selector=selector(place) if where is None else where, **values), origin="Regeln"))
 
     def walk(self, entries, context):
         while entries:
@@ -111,7 +112,7 @@ class Reader:
 
     def attempt(self, text, context):
         """Liest einen Befehl ganz oder gar nicht; liefert den Zusammenhang für seine Untergliederung."""
-        before = len(self.instructions)
+        before = len(self.steps)
         self.quotes = []
 
         def hide(m):
@@ -119,14 +120,20 @@ class Reader:
             return f"«{len(self.quotes) - 1}»"
 
         hidden = " ".join(re.sub(QUOTE, hide, text).split())
+        inner = False
+        if self.sign == "Artikel":
+            # „Artikel 229 § 5“ ist ein Paragraph im Artikel, den kennt der Text nicht. „durch Artikel 2 des Gesetzes vom“ nennt keine Stelle.
+            inner = "§" in hidden
+            hidden = re.sub(r"(?<!durch )\bArtikel[ns]? (?=\d)", "§ ", hidden)
         # „§ 2 Absatz 1 des X-Gesetzes vom ... (BGBl. ...) wird“: Name und Fundstelle stören nur.
         hidden = re.sub(rf"({UNIT}\s*{LABEL}) (?:des|der) [A-ZÄÖÜ\[](?:[^«:]|«\d+»(?=[^«:]*? vom \d))*?(?= {VERB}\b)", r"\1", hidden)
         try:
+            if inner:
+                raise Unknown
             return self.command(hidden, context)
         except (Unknown, ValueError):  # ValueError: Eine Stelle ist nicht eindeutig (place, = ...).
-            del self.instructions[before:]
-            where = f"§ {context['§']}, " if "§" in context else ""
-            self.unknown.append(f"{where}keine Regel passt: {' '.join(text.split())[:200]}")
+            where = f"{self.sign} {context['§']}, " if "§" in context else ""
+            self.steps[before:] = [Step(None, unread=f"{where}keine Regel passt: {' '.join(text.split())[:200]}", origin="Regeln")]
             return context
 
     def command(self, text, context):
@@ -175,7 +182,7 @@ class Reader:
         place = {k: v for k, v in place.items() if LEVELS.index(k) < LEVELS.index(unit)}
         if unit == "§":
             for a, b in zip(before, after):
-                self.emit("change", {"§": a}, "", oldvalue=f"§ {a}", newvalue=f"§ {b}")
+                self.emit("change", {"§": a}, "", oldvalue=f"{self.sign} {a}", newvalue=f"{self.sign} {b}")
         elif unit != "Satz":
             for a, b in zip(before, after):
                 self.emit("change", place | {unit: a}, oldvalue=label(unit, a), newvalue=label(unit, b))
@@ -192,7 +199,7 @@ class Reader:
         gefasst = r"(?:wie folgt (?:neu )?gefasst|durch (?:(?:den|die|das) )?folgenden? [\w§, ]+ ersetzt)"
         if m := re.fullmatch(rf"(?:Die Überschrift(?: (?:des|von) (?P<place>{PLACES}))?|In (?P<other>{PLACES}) wird die Überschrift)(?: wird)? (?:wie folgt (?:neu )?gefasst|durch die folgende Überschrift ersetzt)", head):
             for place in places(m["place"] or m["other"] or "", context):
-                self.emit("change", place, "", title=re.sub(r"^§\s*\d+[a-z]?\s+", "", new))
+                self.emit("change", place, "", title=re.sub(rf"^{SIGN}\s*\d+[a-z]?\s+", "", new))
         elif re.fullmatch(rf"{VERB} {gefasst}", head) and len(context) > 1:
             self.emit("change", context, newvalue=new)
         elif m := re.fullmatch(rf"(?:Dem|Der) (?P<place>{PLACE}) {VERB} (?P<what>.+) vorangestellt", head):
@@ -211,7 +218,7 @@ class Reader:
                 self.emit("change", found[0], where, newvalue=new)
                 return context
             if unit == "§" and len(found) > 1:
-                parts = {re.match(r"§\s*(\d+[a-z]?)", part)[1]: part for part in self.split_sections(new)}
+                parts = {re.match(rf"{SIGN}\s*(\d+[a-z]?)", part)[1]: part for part in self.split_sections(new)}
                 for key in dict.fromkeys([*(p["§"] for p in found), *parts]):
                     operation = "insert" if {"§": key} not in found else "change" if key in parts else "drop"
                     self.emit(operation, {"§": key}, "", newvalue=parts.get(key, ""))
@@ -249,7 +256,7 @@ class Reader:
         name = max(found[0], key=LEVELS.index)
         if "Satz" in name or name == "Innensatz":
             raise Unknown
-        heads = [re.escape(label(name, p[name])) if name != "§" else rf"§\s*{p[name]}\s*$" for p in found]
+        heads = [re.escape(label(name, p[name])) if name != "§" else rf"{SIGN}\s*{p[name]}\s*$" for p in found]
         starts = [re.search(rf"^{head}", new, re.M) for head in heads]
         if not all(starts):
             raise Unknown
@@ -257,14 +264,15 @@ class Reader:
         return [new[a:b].strip() for a, b in zip(cuts, cuts[1:])]
 
     def split_sections(self, new):
-        parts = [part.strip() for part in re.split(r"^(?=§\s*\d+[a-z]?\s*$)", new, flags=re.M) if part.strip()]
-        if not all(re.match(r"§\s*\d", part) for part in parts):
+        # Steht die Überschrift in derselben Zeile, muss davor ein Satz zu Ende sein.
+        parts = [part.strip() for part in re.split(rf"^(?={SIGN}\s*\d+[a-z]?\s*$)|(?<=\.\n)(?={SIGN}\s*\d+[a-z]?[ \t]+{TITLE}$)", new, flags=re.M) if part.strip()]
+        if not all(re.match(rf"{SIGN}\s*\d", part) for part in parts):
             raise Unknown
         return parts
 
     def sections(self, new):
         for part in self.split_sections(new):
-            self.emit("insert", {"§": re.match(r"§\s*(\d+[a-z]?)", part)[1]}, "", newvalue=part)
+            self.emit("insert", {"§": re.match(rf"{SIGN}\s*(\d+[a-z]?)", part)[1]}, "", newvalue=part)
 
     def repeal(self, text, context):
         """'Satz 3 wird aufgehoben', 'In Absatz 2 werden die Sätze 2 und 3 gestrichen'"""
@@ -342,49 +350,46 @@ class Reader:
         return context
 
 
-def read(amendments):
-    """(Befehle, Meldungen zu nicht verstandenen Textstellen)"""
-    reader = Reader()
-    for part in re.split(r"^(?=[ \t]*Artikel[ \t]+(?:\d+[a-z]?|\[Nummer\])[ \t]*$)", amendments, flags=re.M):
-        lines = part.strip().splitlines()
-        if lines and re.match(r"Artikel\s", lines[0]):
+def read(amendments, articles=False):
+    """Befehle und nicht verstandene Textstellen in der Reihenfolge des Textes, als Schritte zum Einarbeiten"""
+    reader = Reader(articles)
+    for part in article_parts(without_page_headers(amendments)):
+        lines, name = part.strip().splitlines(), ""
+        if re.match(r"Artikel\s", lines[0]):
             # Die Artikelüberschrift kann mehrere Zeilen haben oder fehlen, der Befehl beginnt mit der Stelle oder dem Gesetz.
             start = next((n for n, line in enumerate(lines[1:], 1) if re.match(r"\s*(?:§|(?:In|Im|Nach|Vor|Dem|Der|Die|Das|Den|Artikel)\s|\d+\.\s)", line)), 1)
-            part = "\n".join(lines[start:])
+            part, name = "\n".join(lines[start:]), lines[0].strip()
+        before = len(reader.steps)
         reader.walk(commands(part), {})
-    return reader.instructions, reader.unknown
+        reader.steps[before:] = [step._replace(part=name) for step in reader.steps[before:]]
+    return reader.steps
 
 
 def merge(state):
     """Wie graph.app.invoke, nur ohne Sprachmodell"""
     amendments = without_page_headers(state["amendments"])
-    instructions, unknown = read(amendments)
-    state = parse_original_law(state) | {"amendments": amendments, "instructions": instructions,
-                                         "problems": [f"Nicht eingearbeitet, {text}" for text in unknown]}
-    while state["instructions"]:
-        state |= process(state, lambda content, inst: EDITS[inst.operation](content, inst, no_model))
-    # „Vor dem Wort X wird Y eingefügt“ wird zu „X durch Y X ersetzt“, das steht so nicht im Änderungsgesetz.
-    return state | {"problems": [p for p in state["problems"] if "nicht wörtlich im Änderungsgesetz" not in p]}
+    return replay(state["original"], amendments, read(amendments, has_articles(parse_original_law(state)["sections"])))
 
 
 def wording(section):
     return flat(f"{section.title}\n{section.content}") if section else ""
 
 
-def second_opinion(original, amendments, sections):
+def second_opinion(original, amendments, sections, decided=()):
     """Gegenprobe zu einem Ergebnis: ([(Ergebnis, Regeln)] der abweichenden Paragraphen, None wo einer fehlt; [nicht prüfbare Stellen])"""
     own = merge({"original": original, "amendments": amendments})
+    sign = "Artikel" if has_articles(own["sections"]) else "§"
     # Wo die Regeln selbst unsicher sind, sagen sie nichts. Ihre Meldungen nennen den Paragraphen, Zitate zählen dabei nicht.
-    named = [re.findall(r"§\s*(\d+[a-z]?)", re.sub(QUOTE, "", problem)) for problem in own["problems"]]
+    named = [re.findall(rf"{ARTICLE if sign == 'Artikel' else '§'}\s*(\d+[a-z]?)", re.sub(QUOTE, "", problem)) for problem in own["problems"]]
     unsure = {key for keys in named for key in keys}
     old, got, rule = ({paragraph_key(s.identifier): s for s in part}
                       for part in (parse_original_law({"original": original})["sections"], sections, own["sections"]))
     # Ohne Paragraph in der Meldung kann der unverstandene Befehl überall hingehören, dann zählt nur, was die Regeln selbst ändern.
     vague = not all(named)
     keys = [key for key in sorted({**got, **rule}, key=order)
-            if key not in unsure and wording(got.get(key)) != wording(rule.get(key)) and (not vague or wording(old.get(key)) != wording(rule.get(key)))]
+            if key not in unsure and key not in decided and wording(got.get(key)) != wording(rule.get(key)) and (not vague or wording(old.get(key)) != wording(rule.get(key)))]
     return [(got.get(key), rule.get(key)) for key in keys], \
-        [f"§ {key}" for key in sorted(unsure, key=order)] + ["Befehle ohne erkennbaren Paragraphen"] * vague
+        [f"{sign} {key}" for key in sorted(unsure, key=order)] + ["Befehle ohne erkennbaren Paragraphen"] * vague
 
 
 def excerpts(a, b):
@@ -399,11 +404,11 @@ def excerpts(a, b):
     return cut(a, i, j), cut(b, k, l)
 
 
-def objections(original, amendments, sections):
+def objections(original, amendments, sections, decided=()):
     """Die Abweichungen der Gegenprobe als Hinweise"""
     old = {paragraph_key(s.identifier): s for s in parse_original_law({"original": original})["sections"]}
     hints = []
-    for got, rule in second_opinion(original, amendments, sections)[0]:
+    for got, rule in second_opinion(original, amendments, sections, decided)[0]:
         name = (got or rule).identifier
         if not got or not rule:
             hints.append(f"Bitte prüfen, {name}: Den Paragraphen gibt es {'nur im Ergebnis, nicht' if got else 'nicht im Ergebnis, aber'} in der Gegenprobe mit festen Regeln.")

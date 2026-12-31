@@ -1,5 +1,7 @@
 """Anbieter und Modelle: Schlüssel, Auswahl und Aufruf"""
 import os
+import re
+import time
 from importlib import import_module
 from pathlib import Path
 from typing import Callable, NamedTuple
@@ -127,13 +129,23 @@ def model_config(model_id: str) -> dict:
         raise ValueError(f"'{model_id}' ist ungültig. Erwartet: anbieter/modell-id, Anbieter: {', '.join(PROVIDERS)}")
     if not connected(provider):
         raise NotConnected(f"{PROVIDERS[provider].name} ist noch nicht verbunden. Das geht in der Seitenleiste unter „Anbieter verbinden“ oder mit {PROVIDERS[provider].key} in der .env.")
-    return {"recursion_limit": 1000, "configurable": {"provider": provider, "model": model}}
+    return {"recursion_limit": 10_000, "configurable": {"provider": provider, "model": model}}
 
 
 def ask(prompt, config: RunnableConfig):
     # Anbieter und Modell kommen pro Lauf aus der Config, damit parallele Sitzungen sich nicht beeinflussen.
     chosen = config["configurable"]
-    return PROVIDERS[chosen["provider"]].chat(chosen["model"]).invoke(prompt, config)
+    chat = PROVIDERS[chosen["provider"]].chat(chosen["model"])
+    for left in reversed(range(5)):
+        try:
+            return chat.invoke(prompt, config)
+        except Exception as e:
+            wait = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", str(e))
+            seconds = int(wait[1] or 0) * 60 + float(wait[2]) if wait else 15
+            # Ein Lauf stellt viele kurze Anfragen. Das Minutenlimit abwarten, Tageslimit und leeres Guthaben nicht.
+            if not left or getattr(e, "status_code", 0) != 429 or seconds >= 90 or "insufficient_quota" in str(e):
+                raise
+            time.sleep(seconds + 1)
 
 
 llm = RunnableLambda(ask)

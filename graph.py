@@ -2,6 +2,7 @@
 
 import re
 from collections import Counter
+from functools import partial
 
 from langgraph.graph import END
 from langgraph.graph import StateGraph, START
@@ -9,18 +10,19 @@ from langchain.output_parsers import OutputFixingParser, PydanticOutputParser
 from langchain_core.messages import AIMessage
 from langchain_core.prompts import ChatPromptTemplate
 
+from amendment import Part, parts
 from lawtext import (
-    ENUM, KEY, Unresolved, find, insert, is_unit, label_order, missing_sentences, numbering_ok, order, paragraph_key, quote, renumber, replace, scope,
+    ARTICLE, ENUM, KEY, TITLE, Unresolved, find, has_articles, insert, is_unit, label_order, missing_sentences, numbering_ok, order, paragraph_key, quote, renumber, replace, scope,
     sentences, siblings, slot, split_heading, split_law, subsections, unused_quotes, without_page_headers, without_placeholder,
 )
 from providers import llm
 
-from typing import TypedDict, Literal
+from typing import Literal, NamedTuple, TypedDict
 from pydantic import BaseModel, Field
 
 class Instruction(BaseModel):
     law: str = Field(description="Name des betroffenen Gesetzes")
-    paragraph: str = Field(description="Nur der betroffene Paragraph, ohne Absatz. Beispiel: '§ 1'")
+    paragraph: str = Field(description="Nur der betroffene Paragraph (oder Artikel, Anlage), ohne Absatz. Beispiel: '§ 1'")
     selector: str = Field(default="", description="Stelle im Paragraphen, z.B. 'Absatz 1 Satz 2', 'nach Absatz 1 Satz 1', 'am Ende von Absatz 3'. Leer, wenn der ganze Paragraph gemeint ist.")
     operation: Literal["change", "drop", "insert"]
     oldvalue: str = Field(default="", description="Wörter, die ersetzt oder gestrichen werden oder nach denen eingefügt wird. Leer, wenn die ganze Stelle neu gefasst oder aufgehoben wird.")
@@ -85,6 +87,7 @@ So bildest du die Befehle ab:
 - „Die bisherige Nummer 2 wird (zu) Nummer 3“: change, selector "Nummer 2", oldvalue "2.", newvalue "3.". Bei „Die bisherigen Absätze 2 und 3 werden die Absätze 3 und 4“ ein Eintrag je Absatz: oldvalue "(2)", newvalue "(3)", dann oldvalue "(3)", newvalue "(4)".
 
 Nenne im selector immer auch den Absatz, wenn das Änderungsgesetz ihn an übergeordneter Stelle nennt.
+Zählt das geänderte Gesetz Artikel statt Paragraphen (Grundgesetz), steht in paragraph der Artikel, z.B. "Artikel 5". Bei Anlagen steht dort z.B. "Anlage 1".
 
 {format_instructions}
 
@@ -121,26 +124,54 @@ locate_chain = ChatPromptTemplate.from_template(locate_template).partial(
 ) | checked_llm | OutputFixingParser.from_llm(parser=location_parser, llm=checked_llm, max_retries=2)
 
 
+class Step(NamedTuple):
+    """Ein Befehl und was beim Einarbeiten daraus wurde"""
+    instruction: Instruction | None  # None: Text, den die Regeln nicht verstanden haben
+    problems: tuple = ()
+    part: str = ""  # Abschnitt des Änderungsgesetzes
+    unread: str = ""  # der nicht verstandene Text
+    accepted: bool = True
+    origin: str = "Modell"  # oder "Regeln", "Hand"
+
+    @property
+    def open(self):
+        return self.accepted and any(problem.startswith("Nicht eingearbeitet") for problem in self.problems)
+
+
 class AmendmentParserState(TypedDict):
     text: str
     original: str
     amendments: str
-    instructions: list[Instruction]
+    parts: list[Part]  # noch nicht gelesene Abschnitte
+    part: str  # Name des zuletzt gelesenen
+    instructions: list[Instruction]  # gelesen, aber noch nicht eingearbeitet
+    done: list[Step]
     sections: list[LawSection]
     problems: list[str]
+    found: dict  # vom Modell benannte Fundstellen, damit sich der Lauf ohne Modell wiederholen lässt
 
+
+def reading_gaps(amendments, instructions):
+    """Was beim Lesen offenbar verloren ging"""
+    used = [text for i in instructions for text in (i.oldvalue, i.newvalue, f"{i.title} {i.newvalue}")]
+    return [f"Übersehen, bitte prüfen: „{' '.join(q.split())[:100]}“ aus dem Änderungsgesetz gehört zu keiner Änderung."
+            for q in unused_quotes(amendments, used)] + \
+        [f"Bitte prüfen, nicht alle Sätze übernommen: {command}"
+         for command in missing_sentences(amendments, [(i.selector, i.oldvalue) for i in instructions])]
 
 
 def load_amendments(state: AmendmentParserState) -> AmendmentParserState:
-    amendments = without_page_headers(state.get("amendments"))
-    instructions = extract_chain.invoke({"input": amendments}).instructions
-    used = [text for i in instructions for text in (i.oldvalue, i.newvalue, f"{i.title} {i.newvalue}")]
-    problems = [f"Übersehen, bitte prüfen: „{' '.join(q.split())[:100]}“ aus dem Änderungsgesetz gehört zu keiner Änderung."
-                for q in unused_quotes(amendments, used)]
-    problems += [f"Bitte prüfen, nicht alle Sätze übernommen: {command}"
-                 for command in missing_sentences(amendments, [(i.selector, i.oldvalue) for i in instructions])]
-    state = {**state, "amendments": amendments, "instructions": instructions, "problems": problems}
-    return state if instructions else cross_check(parse_original_law(state))
+    """Lässt das Modell den nächsten Abschnitt lesen."""
+    part, *rest = state["parts"]
+    instructions = extract_chain.invoke({"input": section_prompt(part)}).instructions
+    return {**state, "parts": rest, "part": part.name, "instructions": instructions,
+            "problems": state["problems"] + reading_gaps(part.text, instructions)}
+
+
+def section_prompt(part):
+    if not part.context:
+        return part.text
+    return f"Zusammenhang, nur zum Einordnen der Stellen, daraus keine Einträge bilden:\n{''.join(part.context).strip()}\n\nZu zerlegender Abschnitt:\n{part.text}"
 
 
 def parse_original_law(state: AmendmentParserState) -> AmendmentParserState:
@@ -150,27 +181,32 @@ def parse_original_law(state: AmendmentParserState) -> AmendmentParserState:
         for identifier, title, content, above in split_law(original)
     ]
     if not sections:
-        raise ValueError("Im Gesetzestext wurde kein Paragraph gefunden (Zeilen, die mit '§ 1' beginnen).")
+        raise ValueError("Im Gesetzestext wurde kein Paragraph und kein Artikel gefunden (Zeilen, die mit „§ 1“ oder „Artikel 1“ beginnen).")
     return {**state, "sections": sections}
 
 
-def locate(content: str, inst: Instruction, start: int, end: int, task: str, check):
-    """Lässt das Modell die Stelle benennen. check macht daraus das Ergebnis oder wirft Unresolved."""
-    feedback = ""
+def locate(content: str, inst: Instruction, start: int, end: int, task: str, check, found=None, ask=True):
+    """Lässt das Modell die Stelle benennen. check macht daraus das Ergebnis oder wirft Unresolved. found merkt sich die Antworten, ohne ask zählen nur diese."""
+    feedback, known = "", (content[start:end], inst.selector, task)
+    if not ask and known not in (found or {}):
+        raise Unresolved("Die Stelle ist ohne Sprachmodell nicht eindeutig")
     for attempt in range(2):
-        found = locate_chain.invoke({
+        answer = found[known] if not ask else locate_chain.invoke({
             "content": content[start:end], "selector": inst.selector or "ganzer Paragraph", "task": task, "feedback": feedback
         })
         try:
             spans = []
-            for passage in found.passages:
+            for passage in answer.passages:
                 hits = find(content[start:end], passage)
                 if len(hits) != 1:
                     raise Unresolved(f"Ausschnitt kommt {len(hits)}-mal vor: {passage[:80]}")
                 spans.append((start + hits[0][0], start + hits[0][1]))
             if not spans:
                 raise Unresolved("Stelle nicht gefunden")
-            return check(spans, found.before)
+            result = check(spans, answer.before)
+            if found is not None:
+                found[known] = answer
+            return result
         except Unresolved as e:
             error, feedback = e, f"Dein letzter Versuch war ungültig: {e}\n"
     raise error
@@ -338,6 +374,9 @@ def place_not_words(operation, texts, amendments, content):
             return {}
     last = re.search(rf"\b({names})\s+({KEY})$", selector)
     named = last and last[2] in (before[2], after and after[2]) and last[1]
+    starts = lambda name: re.search(rf"^{re.escape(FORMS[name].format(before[2]))}\s", content, re.M)
+    if named and old == f"({before[2]})" and old[1].isdigit() and starts("Absatz") and not starts(named):
+        named = "Absatz"  # „(2)“ mit der Stelle „Nummer 2“, aber es gibt nur den Absatz.
     unit = before[1] or operation == "change" and named
     if not unit:
         # Nur „17f“: Die Schreibweise am Zeilenanfang zeigt, was gemeint ist.
@@ -356,25 +395,35 @@ def place_not_words(operation, texts, amendments, content):
     return {"oldvalue": FORMS[unit].format(before[2]), "newvalue": FORMS[unit].format(after[2])}
 
 
-def process(state: AmendmentParserState, edit) -> AmendmentParserState:
-    """Arbeitet die nächste Änderung ein. Was nicht eindeutig geht, bleibt unverändert und kommt in problems."""
+def process(state: AmendmentParserState, edit, literal=True) -> AmendmentParserState:
+    """Arbeitet die nächste Änderung ein. Was nicht eindeutig geht, bleibt unverändert und kommt in problems. literal: Neuer Text muss im Änderungsgesetz stehen."""
     inst, *rest = state.get("instructions")
-    sections, problems = list(state.get("sections")), list(state.get("problems") or [])
+    sections, problems, read = list(state.get("sections")), [], inst
+    # Neue Paragraphen heißen wie die vorhandenen: „§ 5a“, „Art 5a“
+    articles, prefix = has_articles(sections), re.match(r"\D*", sections[0].identifier)[0]
+    sign = ARTICLE if articles else "§"
     name = f"{OPERATIONS[inst.operation]} {inst.paragraph} {inst.selector}".strip()
 
     # Manche Modelle übernehmen die Anführungszeichen um das Zitat.
     texts = {field: re.sub(r"^„(.*)“[.,]?$", r"\1", getattr(inst, field).strip(), flags=re.S)
              for field in ("newvalue", "oldvalue", "title", "selector")}
     # Manche schreiben „§ 16 Absatz 1“ ins Feld für den Paragraphen, dann gehört der Absatz zur Stelle.
-    absatz = re.match(r"\s*§\s*\d+[a-z]?\s+(Absatz\s+\d+[a-z]?.*)", inst.paragraph)
+    absatz = re.match(rf"\s*{sign}\s*\d+[a-z]?\s+(Absatz\s+\d+[a-z]?.*)", inst.paragraph)
     if absatz and "Absatz" not in texts["selector"]:
         texts["selector"] = f"{absatz[1].strip()} {texts['selector']}".strip()
+    # Oder die Wörter, nach denen eingefügt wird, stehen mit in der Stelle.
+    words = inst.operation == "insert" and re.fullmatch(r"(.*?),?\s*nach (?:dem Wort|den Wörtern|der Angabe|den Angaben) „([^“]+)“", texts["selector"])
+    if words and texts["oldvalue"] in ("", words[2]):
+        texts["selector"], texts["oldvalue"] = words.groups()
     content = next((s.content for s in sections if paragraph_key(s.identifier) == paragraph_key(inst.paragraph)), "")
     unclear = None
     try:
         texts |= place_not_words(inst.operation, texts, state.get("amendments"), content)
     except Unresolved as e:
         unclear = e
+    if articles and "§" in inst.paragraph + texts["selector"]:
+        # „Artikel 229 § 5“ im Einführungsgesetz zum BGB: Der Absatz 1 davon ist nicht der erste des Artikels.
+        unclear = Unresolved("Paragraphen innerhalb eines Artikels lassen sich nicht ansteuern")
     heading = None
     if inst.operation == "insert":
         # "nach Satz 1" mit "Satz 1" als oldvalue meint die Stelle, nicht die Wörter. Zitierte Wörter stehen in Anführungszeichen.
@@ -382,14 +431,14 @@ def process(state: AmendmentParserState, edit) -> AmendmentParserState:
         if texts["oldvalue"] in texts["selector"] and (not quoted or re.match(r"(?:nach|vor)\s", texts["selector"], re.I)):
             texts["oldvalue"] = ""
         # „Nach § 1 wird folgender § 1a eingefügt“: Es zählt der Paragraph, der den neuen Text überschreibt.
-        heading = re.match(r"§\s*\d+[a-z]?(?=\s*\n)", texts["newvalue"]) or re.match(r"§\s*\d+[a-z]?\b", texts["title"])
+        heading = re.match(rf"{sign}\s*\d+[a-z]?(?=\s*\n|[ \t]+{TITLE}\n)", texts["newvalue"]) or re.match(rf"{sign}\s*\d+[a-z]?\b", texts["title"])
         if heading:
             inst = inst.model_copy(update={"paragraph": heading[0]})
             texts["selector"] = texts["oldvalue"] = ""
     key = paragraph_key(inst.paragraph)
     whole = inst.operation == "insert" and not texts["selector"] and not texts["oldvalue"] and bool(texts["title"] or heading)
     # „§ 4 wird zu § 3“. „In § 4 wird die Angabe „§ 4“ durch die Angabe „§ 3“ ersetzt“ steht dagegen in Anführungszeichen.
-    target = re.fullmatch(r"§\s*(\d+[a-z]?)", texts["newvalue"] or texts["title"])
+    target = re.fullmatch(rf"{sign}\s*(\d+[a-z]?)", texts["newvalue"] or texts["title"])
     renamed = target and inst.operation == "change" and not texts["selector"] and target[1] != key \
         and texts["oldvalue"] in ("", inst.paragraph.strip()) and f"„{texts['newvalue'] or texts['title']}“" not in state.get("amendments")
     if not texts["selector"] and not texts["oldvalue"]:
@@ -398,7 +447,7 @@ def process(state: AmendmentParserState, edit) -> AmendmentParserState:
         # Nummern wie "(1)" oder "3." und Satzzeichen ("durch ein Komma") ergeben sich aus dem Befehl, nicht aus einem Zitat.
         if texts[field] and not re.fullmatch(rf"{ENUM}|[.,;:]", texts[field]):
             wording = quote(state.get("amendments"), texts[field])
-            if not wording:
+            if not wording and literal:
                 problems.append(f"Bitte prüfen, {name}: Der neue Text steht so nicht wörtlich im Änderungsgesetz.")
             # Zitate im Zitat stehen im Änderungsgesetz in halben Anführungszeichen.
             texts[field] = re.sub("‚([^‚‘]*)‘", r"„\1“", wording or texts[field])
@@ -414,7 +463,7 @@ def process(state: AmendmentParserState, edit) -> AmendmentParserState:
         if unclear:
             raise unclear
         if renamed and index is not None:
-            sections[index] = sections[index].model_copy(update={"identifier": f"§ {target[1]}"})
+            sections[index] = sections[index].model_copy(update={"identifier": f"{prefix}{target[1]}"})
             sections = [s for i, s in enumerate(sections) if i == index or paragraph_key(s.identifier) != target[1] or not empty(s)]
         elif whole and index is not None and inst.newvalue:
             new = sections[index].model_copy(update={"title": inst.title, "content": inst.newvalue})
@@ -433,96 +482,127 @@ def process(state: AmendmentParserState, edit) -> AmendmentParserState:
             })
         elif inst.operation == "insert" and re.fullmatch(r"\d+[a-z]?", key) and not inst.selector and inst.newvalue:
             index = sum(order(paragraph_key(s.identifier)) < order(key) for s in sections)
-            sections.insert(index, LawSection(law=sections[0].law, identifier=f"§ {key}", title=inst.title, content=inst.newvalue))
+            sections.insert(index, LawSection(law=sections[0].law, identifier=f"{prefix}{key}", title=inst.title, content=inst.newvalue))
         else:
             raise Unresolved("Den Paragraphen gibt es im Gesetzestext nicht")
     except Unresolved as e:
         problems.append(f"Nicht eingearbeitet, {name}: {e}")
-    if not rest:
-        messy = {paragraph_key(identifier) for identifier, _, content, _ in split_law(state.get("original") or "") if not numbering_ok(content)}
-        problems += [f"Bitte prüfen, {s.identifier}: Die Absätze oder Nummern sind nicht fortlaufend nummeriert, vermutlich fehlt eine Änderung."
-                     for s in sections if not numbering_ok(s.content) and paragraph_key(s.identifier) not in messy]
-        count = Counter(s.identifier for s in sections)
-        problems += [f"Bitte prüfen, {name}: Den Paragraphen gibt es jetzt doppelt, vermutlich fehlt eine Umnummerierung."
-                     for name in count if count[name] > 1]
-    return {"sections": sections, "instructions": rest, "problems": problems}
+    return {"sections": sections, "instructions": rest, "problems": [*(state.get("problems") or []), *problems],
+            "done": [*(state.get("done") or []), Step(read, tuple(problems), state.get("part") or "")]}
 
-def change_passage(state: AmendmentParserState) -> AmendmentParserState:
-    return process(state, change)
+EDITS = {"change": change, "drop": drop, "insert": insert_text}
 
-def drop_passage(state: AmendmentParserState) -> AmendmentParserState:
-    return process(state, drop)
 
-def insert_passage(state: AmendmentParserState) -> AmendmentParserState:
-    return process(state, insert_text)
+def finish(state, second=True, decided=()):
+    """Prüfungen am fertigen Text. second: mit Gegenprobe, decided: Paragraphen, über die schon ein Mensch entschieden hat"""
+    sections, before = state["sections"], {paragraph_key(i): c for i, _, c, _ in split_law(state["original"])}
+    problems = [f"Bitte prüfen, {s.identifier}: Die Absätze oder Nummern sind nicht fortlaufend nummeriert, vermutlich fehlt eine Änderung."
+                for s in sections if not numbering_ok(s.content) and numbering_ok(before.get(paragraph_key(s.identifier), ""))]
+    count = Counter(s.identifier for s in sections)
+    problems += [f"Bitte prüfen, {name}: Den Paragraphen gibt es jetzt doppelt, vermutlich fehlt eine Umnummerierung." for name in count if count[name] > 1]
+    if second:
+        problems += cross_check(state, decided)
+    return {**state, "problems": state["problems"] + problems}
 
-def router(state: AmendmentParserState) -> AmendmentParserState:
-    return {**state}
 
-def route(state: AmendmentParserState) -> Literal["change", "drop", "insert", END]:
-    return state.get("instructions")[0].operation
-
-def empty(state: AmendmentParserState) -> Literal["Empty", "Not Empty"]:
-    if len(state.get("instructions", [])) == 0:
-        return "Empty"
-    return "Not Empty"
-
-def cross_check(state: AmendmentParserState) -> AmendmentParserState:
+def cross_check(state, decided=()):
     """Die Regeln lesen dasselbe Änderungsgesetz ohne Sprachmodell. Was sie anders ändern, wird zum Hinweis, der Text bleibt."""
     import rules  # rules.py baut auf diesem Modul auf
 
     try:
-        hints = rules.objections(state["original"], state["amendments"], state["sections"])
+        return rules.objections(state["original"], state["amendments"], state["sections"], decided)
     except Exception as e:
         # Der Lauf mit dem Sprachmodell ist bezahlt und fertig, die Gegenprobe darf ihn nicht verwerfen.
-        hints = [f"Die Gegenprobe mit festen Regeln ist ausgefallen ({type(e).__name__}: {e})."]
-    return {**state, "problems": state["problems"] + hints}
+        return [f"Die Gegenprobe mit festen Regeln ist ausgefallen ({type(e).__name__}: {e})."]
 
-def instruction_end(state: AmendmentParserState) -> AmendmentParserState:
-    return state if state["instructions"] else cross_check(state)
+
+def replay(original, amendments, steps, found=None, notes=(), second=False):
+    """Arbeitet die angenommenen Befehle von vorn ein, ohne Sprachmodell. found: was es im ersten Lauf an Fundstellen benannt hat"""
+    state = parse_original_law({"original": original, "amendments": amendments, "problems": [], "done": []})
+    look = partial(locate, found=found or {}, ask=False)
+    done, decided = [], set()
+    for step in steps:
+        if not step.accepted or step.origin == "Hand":
+            decided.add(paragraph_key(step.instruction.paragraph) if step.instruction else "")
+        if not step.accepted:
+            done.append(step._replace(problems=()))
+        elif step.instruction is None:
+            done.append(step._replace(problems=(f"Nicht eingearbeitet, {step.unread}",)))
+        else:
+            before = {paragraph_key(s.identifier) for s in state["sections"]}
+            try:
+                state |= process({**state, "instructions": [step.instruction], "done": []},
+                                 lambda content, inst: EDITS[inst.operation](content, inst, look), literal=step.origin == "Modell")
+            except Exception:
+                if step.origin != "Hand":
+                    raise
+                # Eingaben von Hand folgen keinem Muster, eine unmögliche darf nicht das ganze Ergebnis kosten.
+                done.append(step._replace(problems=("Nicht eingearbeitet, die Angaben passen nicht zusammen.",)))
+                continue
+            if step.origin == "Hand":
+                decided |= {paragraph_key(s.identifier) for s in state["sections"]} - before
+            done.append(step._replace(problems=state["done"][0].problems))
+    gaps = reading_gaps(amendments, [step.instruction for step in steps if step.instruction]) if notes else ()
+    return finish({**state, "done": done, "problems": [note for note in notes if note in gaps] + [p for step in done for p in step.problems]}, second, decided)
+
+
+# Ablauf
 
 def init(state: AmendmentParserState) -> AmendmentParserState:
+    """Ein abgebrochener Lauf bringt seinen Stand mit und macht dort weiter."""
+    if state.get("sections"):
+        return {**state}
+    amendments = without_page_headers(state["amendments"])
+    return {**state, "amendments": amendments, "parts": parts(amendments), "part": "", "instructions": [], "done": [], "problems": [], "found": {}}
+
+def load_original(state: AmendmentParserState) -> AmendmentParserState:
+    return state if state.get("sections") else parse_original_law(state)
+
+def editing(edit):
+    def node(state: AmendmentParserState) -> AmendmentParserState:
+        found = dict(state["found"])
+        return {**process(state, lambda content, inst: edit(content, inst, partial(locate, found=found))), "found": found}
+    return node
+
+def router(state: AmendmentParserState) -> AmendmentParserState:
     return {**state}
+
+def route(state: AmendmentParserState) -> Literal["change", "drop", "insert"]:
+    return state["instructions"][0].operation
+
+def instruction_end(state: AmendmentParserState) -> AmendmentParserState:
+    return {**state}
+
+def following(state: AmendmentParserState) -> Literal["Instruction", "Section", "Empty"]:
+    return "Instruction" if state["instructions"] else "Section" if state["parts"] else "Empty"
 
 
 workflow = StateGraph(AmendmentParserState)
 workflow.add_node("init", init)
+workflow.add_node("load_original", load_original)
 workflow.add_node("load_instructions", load_amendments)
-workflow.add_node("load_original", parse_original_law)
 workflow.add_node("router", router)
-workflow.add_node("change", change_passage)
-workflow.add_node("drop", drop_passage)
-workflow.add_node("insert", insert_passage)
+for operation, edit in EDITS.items():
+    workflow.add_node(operation, editing(edit))
+    workflow.add_edge(operation, "instruction_end")
 workflow.add_node("instruction_end", instruction_end)
+workflow.add_node("finish", lambda state: finish(state))
 
 workflow.add_edge(START, "init")
-workflow.add_edge("init", "load_instructions")
-workflow.add_edge("load_original", "router")
-
-workflow.add_conditional_edges("load_instructions", empty, {
-    "Empty": END,
-    "Not Empty": 'load_original'
-})
-
-workflow.add_conditional_edges("router", route, {
-    "change": "change",
-    "drop": "drop",
-    "insert": "insert",
-})
-
-workflow.add_edge("change", "instruction_end")
-workflow.add_edge("drop", "instruction_end")
-workflow.add_edge("insert", "instruction_end")
-
-workflow.add_conditional_edges("instruction_end", empty, {
-    "Empty": END,
-    "Not Empty": "router"
-})
+workflow.add_edge("init", "load_original")
+for node in ("load_original", "load_instructions", "instruction_end"):
+    # Erst alle Befehle eines Abschnitts einarbeiten, dann den nächsten lesen.
+    workflow.add_conditional_edges(node, following, {"Instruction": "router", "Section": "load_instructions", "Empty": "finish"})
+workflow.add_conditional_edges("router", route, {operation: operation for operation in EDITS})
+workflow.add_edge("finish", END)
 
 
 app = workflow.compile()
 
 if __name__ == "__main__":
     # Zeichnet das Workflow-Diagramm für die README neu (braucht Internet).
+    drawing = app.get_graph()
+    # LangGraph zeichnet bei Schleifen zusätzlich Kanten zum Ende, die es nicht gibt.
+    drawing.edges = [edge for edge in drawing.edges if edge.target != END or edge.source == "finish"]
     with open("graph.png", "wb") as file:
-        file.write(app.get_graph().draw_mermaid_png())
+        file.write(drawing.draw_mermaid_png())

@@ -6,5 +6,7 @@ langchain_groq==0.3.2
 langgraph==0.3.34
 openai>=2.15,<4
 pydantic==2.11.3
+python-docx==1.2.0
 python-dotenv==1.1.0
+reportlab==5.1.0
 streamlit==1.44.1
