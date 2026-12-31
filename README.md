@@ -15,10 +15,21 @@ Or put it there yourself: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY` 
 
 Choose the task in the sidebar, then a demo law or "Eigener Text" to paste your own:
 
-- **Änderungsgesetz einarbeiten**: law + amendment → new version. If you paste an act that amends several laws, you pick the article.
+- **Änderungsgesetz einarbeiten**: law + amendment → new version, read by a language model or by fixed rules (no API key needed, only the usual
+  wordings, and no second reading as a check). Laws may count sections (§) or articles (Grundgesetz, EGBGB).
 - **Änderungsgesetz erstellen**: edit the law, get the amending commands ("In § 2 Satz 1 wird das Wort … ersetzt"). This needs no
   language model and no API key. Every draft is checked by applying it to the old version again, which has to give exactly the new version.
 - **Methoden vergleichen**: measure how correctly methods and language models apply an amendment (see below).
+
+If you paste an act that amends several laws, the articles that name your law are preselected, and you can pick several. A warning appears if the
+act amends a different law. If parts come into force at different dates (amendment.py), you choose the date and only what is in force by then is applied.
+
+The result can be worked on without calling a model again:
+
+- Commands that could not be applied are listed first, with the current text of the section and a form to correct them.
+- Every command can be rejected, changed or added by hand. The new version is always rebuilt from the old law.
+- "Synopse herunterladen" exports both versions side by side as Word or PDF (synopsis.py).
+- "Nächste Änderung einarbeiten" takes the new version as the old law for the next amendment.
 
 After a model has applied an amendment, the rules in rules.py read it a second time without a model. Sections where they get a different text
 are reported as a hint and can be compared. The text itself is never changed by this check, and sections the rules cannot read are named.
@@ -41,7 +52,7 @@ and optionally `changes.txt` and `expected.txt`, the same layout as `demo/`. You
 | --- | --- | --- |
 | Regeln (rules.py) | code | code |
 | Modell liest (graph.py) | model, the rules only add hints | code, asks the model only if a place is ambiguous |
-| Modell schreibt | model | model |
+| Modell schreibt | model, only sees the sections named in the current part | model |
 
 - **Richtig**: share of the required text changes that were made exactly as in the official version. Doing nothing scores 0 %.
 - **Fehlerfrei**: laws that match the official version word for word.
@@ -107,9 +118,10 @@ removed from the amendment in `awaffv` and `eu_ewrhwv`, and in `sgb_14`, `rheins
 The workflow looks like this:
 ![LangGraph-Workflow](graph.png)
 
-In load_instructions the model turns the amendment into a list of single instructions.
 load_original splits the law into its sections. This and every edit of the law text is done by plain code (lawtext.py).
-Then each instruction is routed to the node for its operation (change, drop, insert).
+The amendment goes to the model part by part: amendment.py splits it at articles and numbers, long numbers also at letters. In load_instructions
+the model turns one part into a list of single instructions. Each is routed to the node for its operation (change, drop, insert), then the next
+part is read. If a run breaks off, the app continues with the part where it stopped. finish runs the checks on the complete text.
 
 A node finds the place by subsection, sentence and wording. Only if that is not unique, the model is asked to quote the passage,
 and the quote has to occur exactly once in the law. So the model never writes law text itself:

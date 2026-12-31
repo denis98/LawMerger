@@ -19,21 +19,22 @@ from langchain_core.prompts import ChatPromptTemplate
 
 import rules
 from draft import sections_of
-from graph import LawSection, app, checked_llm
-from lawtext import paragraph_key, without_page_headers
+from amendment import parts
+from graph import LawSection, app, checked_llm, section_prompt
+from lawtext import QUOTE, SIGN, join_law, order, paragraph_key
 from providers import MODELS, NotConnected, model_config
 
 FOLDER = Path(__file__).parent / "vergleiche"
 
 direct_chain = ChatPromptTemplate.from_template("""
-Arbeite das Änderungsgesetz in das Gesetz ein und gib das vollständige Gesetz in der neuen Fassung aus.
+Arbeite den Abschnitt eines Änderungsgesetzes in die Paragraphen eines Gesetzes ein und gib sie vollständig in der neuen Fassung aus.
 
-- Gib alle Paragraphen aus, auch die unveränderten, jeweils beginnend mit einer eigenen Zeile „§ Nummer Überschrift“.
+- Gib alle Paragraphen aus, auch die unveränderten, jeweils beginnend mit einer eigenen Zeile „§ Nummer Überschrift“ (oder „Art Nummer“, wenn das Gesetz Artikel zählt).
 - Ändere nur, was das Änderungsgesetz anordnet. Übernimm jeden anderen Text zeichengenau, samt Absatznummern, Aufzählungszeichen und Zeilenumbrüchen.
 - Kürze nichts, kommentiere nichts, benutze kein Markdown.
 - Für einen aufgehobenen Paragraphen oder Absatz schreibe an seine Stelle „(weggefallen)“.
 
-Gesetz:
+Paragraphen des Gesetzes:
 {law}
 
 Änderungsgesetz:
@@ -42,11 +43,25 @@ Gesetz:
 
 
 def write_directly(state, config):
-    answer = direct_chain.invoke({"law": state["original"], "amendments": without_page_headers(state["amendments"])}, config=config).content
-    answer = re.sub(r"<think>.*?</think>", "", answer, flags=re.S)
-    # Formatierung ist kein inhaltlicher Fehler.
-    answer = re.sub(r"^[ \t]*(?:```.*|#+[ \t]*)|\*\*", "", answer, flags=re.M)
-    return {"sections": sections_of(answer), "problems": []}
+    """Abschnitt für Abschnitt. Das Modell sieht und schreibt nur die Paragraphen, die der Abschnitt außerhalb von Zitaten nennt."""
+    sections = sections_of(state["original"])
+    for part in parts(state["amendments"]):
+        # Fundstellen wie „durch Artikel 4 des Gesetzes vom“ sind keine Stellen im Gesetz.
+        text = re.sub(r"durch\s+Artikel\s+\w+", "", re.sub(QUOTE, "", "".join(part.context) + part.text))
+        named = set()
+        for listed in re.findall(rf"{SIGN}+n?\s*(\d+[a-z]?\b(?:\s*(?:,|und|bis)\s*\d+[a-z]?\b)*)", text):  # „Die §§ 47 bis 49“
+            keys = re.findall(r"\d+[a-z]?", listed)
+            named |= {s.identifier for s in sections if paragraph_key(s.identifier) in keys
+                      or "bis" in listed and order(keys[0]) < order(paragraph_key(s.identifier)) < order(keys[-1])}
+        shown = [s for s in sections if s.identifier in named] or sections
+        answer = direct_chain.invoke({"law": join_law("", shown), "amendments": section_prompt(part)}, config=config).content
+        answer = re.sub(r"<think>.*?</think>", "", answer, flags=re.S)
+        # Formatierung ist kein inhaltlicher Fehler.
+        answer = re.sub(r"^[ \t]*(?:```.*|#+[ \t]*)|\*\*", "", answer, flags=re.M)
+        written = sections_of(answer)
+        gone = {paragraph_key(s.identifier) for s in [*shown, *written]}
+        sections = sorted([s for s in sections if paragraph_key(s.identifier) not in gone] + written, key=lambda s: order(paragraph_key(s.identifier)))
+    return {"sections": sections, "problems": []}
 
 
 class Method(NamedTuple):
@@ -59,7 +74,7 @@ class Method(NamedTuple):
 METHODS = {
     "Regeln": Method("Code liest und ändert, ohne Sprachmodell", lambda state, config: rules.merge(state), False),
     "Modell liest": Method("Das Modell liest die Befehle, der Code ändert den Text", lambda state, config: app.invoke(state, config=config)),
-    "Modell schreibt": Method("Das Modell schreibt die neue Fassung selbst", write_directly),
+    "Modell schreibt": Method("Das Modell schreibt die neue Fassung der betroffenen Paragraphen selbst", write_directly),
 }
 
 
@@ -139,24 +154,16 @@ def attempt(method, model, data):
     """Ein Lauf als Dictionary, das sich als JSON speichern lässt. Fehler des Anbieters landen in error."""
     result = {"method": method, "model": model, "sections": [], "problems": [], "seconds": 0, "tokens": 0, "error": "", "outage": False}
     state = {"text": data["law"], "original": data["law"], "amendments": data["changes"], "instructions": [], "sections": [], "problems": []}
-    for left in reversed(range(5)):
-        usage, start = UsageMetadataCallbackHandler(), time.monotonic()
-        try:
-            config = model_config(model) | {"callbacks": [usage]} if METHODS[method].needs_model else None
-            done = METHODS[method].run(state, config)
-            result |= {"sections": [s.model_dump() for s in done["sections"]], "problems": done["problems"], "error": "", "outage": False}
-        except Exception as e:
-            result["error"] = f"{type(e).__name__}: {str(e)[:300]}"
-            result["outage"] = outage(e)
-            wait = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", str(e))
-            seconds = int(wait[1] or 0) * 60 + float(wait[2]) if wait else 15
-            # Minutenlimit abwarten, Tageslimit und leeres Guthaben nicht.
-            if left and getattr(e, "status_code", 0) == 429 and seconds < 90 and "insufficient_quota" not in str(e):
-                time.sleep(seconds + 1)
-                continue
-        result["seconds"] = round(time.monotonic() - start, 1)
-        result["tokens"] = sum(u["total_tokens"] for u in usage.usage_metadata.values())
-        return result
+    usage, start = UsageMetadataCallbackHandler(), time.monotonic()
+    try:
+        config = model_config(model) | {"callbacks": [usage]} if METHODS[method].needs_model else None
+        done = METHODS[method].run(state, config)
+        result |= {"sections": [s.model_dump() for s in done["sections"]], "problems": done["problems"]}
+    except Exception as e:
+        result |= {"error": f"{type(e).__name__}: {str(e)[:300]}", "outage": outage(e)}
+    result["seconds"] = round(time.monotonic() - start, 1)
+    result["tokens"] = sum(u["total_tokens"] for u in usage.usage_metadata.values())
+    return result
 
 
 def variants(methods, models):

@@ -56,29 +56,34 @@ def cut(pieces, length):
     return [p for p in head if p[1]], [p for p in tail if p[1]]
 
 
-def lines(pieces):
-    """Absätze, Nummern und Buchstaben eingerückt, die Bezeichnung hängt links."""
-    rows = [[]]
+def rows(pieces):
+    """Zeilen als [(Einrückung, Stücke der Bezeichnung, Stücke des Texts)]"""
+    split = [[]]
     for kind, text in pieces:
         first, *more = text.split("\n")
-        rows[-1].append((kind, first))
-        rows += [[(kind, part)] for part in more]
-    result, inside = "", 0
-    for row in rows:
+        split[-1].append((kind, first))
+        split += [[(kind, part)] for part in more]
+    result, inside = [], 0
+    for row in split:
         plain = "".join(text for _, text in row)
         if not plain.strip():
             continue
         label = LABEL.match(plain)
         if not label:
-            result += f'<div class="line in{inside}"><div class="txt">{markup(row)}</div></div>'
+            result.append((inside, [], row))
             continue
         name = label[0].strip()
         # Außerhalb eines Absatzes beginnt die Aufzählung ganz links.
         inside = 1 if name[0] == "(" else inside
         depth = 0 if name[0] == "(" else inside + (0 if name[0].isdigit() else len(name) - 1)
-        number, text = cut(row, label.end())
-        result += f'<div class="line in{min(depth, 3)}"><div class="no">{markup(number)}</div><div class="txt">{markup(text)}</div></div>'
+        result.append((min(depth, 3), *cut(row, label.end())))
     return result
+
+
+def lines(pieces):
+    """Absätze, Nummern und Buchstaben eingerückt, die Bezeichnung hängt links."""
+    return "".join(f'<div class="line in{depth}">' + (f'<div class="no">{markup(number)}</div>' if number else "") + f'<div class="txt">{markup(text)}</div></div>'
+                   for depth, number, text in rows(pieces))
 
 
 def sides(old, new):

@@ -5,6 +5,12 @@ from difflib import SequenceMatcher
 ENUM = r"(?:\d+[a-z]?\.|[a-z]{1,2}\)|\(\d+[a-z]?\))"
 # Im neuen Wortlaut stehen selbst Zitate: „... auf dem Sicherheitsniveau „hoch“ anerkannt ...“
 QUOTE = r"„(?:[^„“]|„[^„“]*“)*“"
+# Grundgesetz und Einführungsgesetze zählen Artikel statt Paragraphen, gesetze-im-internet.de schreibt „Art 1“.
+ARTICLE = r"\bArt(?:ikel|\.)?"
+SIGN = rf"(?:§|{ARTICLE})"
+ANNEX = r"(?:Anlage|Anhang)(?:\s+(?:\d+[a-z]?|[IVX]+|[A-Z])\b)?|Schlussformel"
+# Überschrift eines Paragraphen auf eigener Zeile, auch mit Titel dahinter, aber kein Verweis („§ 2 Absatz 1 ...“)
+TITLE = r"(?!Abs|Satz|Nr\.|Nummer|Buchst)[A-ZÄÖÜ][^\n]*[^\s.,;:]"
 
 
 class Unresolved(Exception):
@@ -12,27 +18,41 @@ class Unresolved(Exception):
 
 
 def paragraph_key(text):
-    """'§ 2 Absatz 1' -> '2'. Modelle liefern mal Absätze mit, mal geschützte Leerzeichen (U+202F)."""
-    match = re.search(r"§+\s*(\d+[a-z]?)\b", text)
+    """'§ 2 Absatz 1' -> '2', 'Art 5' -> '5', 'Anlage 1 (zu § 2)' -> 'Anlage 1'. Modelle liefern mal Absätze mit, mal geschützte Leerzeichen (U+202F)."""
+    annex = re.match(rf"\s*({ANNEX})", text)
+    if annex:
+        return " ".join(annex[1].split())
+    match = re.search(rf"(?:§+|{ARTICLE}n?)\s*(\d+[a-z]?)\b", text)
     return match[1] if match else text.strip()
 
 
 def order(key):
-    """'1' < '1a' < '2' < '10'"""
-    number, letter = re.fullmatch(r"(\d+)([a-z]?)", key).groups()
-    return int(number), letter
+    """'1' < '1a' < '2' < '10', Anlagen stehen dahinter und behalten beim Sortieren ihre Reihenfolge."""
+    match = re.fullmatch(r"(\d+)([a-z]?)", key)
+    return (int(match[1]), match[2]) if match else (10 ** 6, "")
 
 
 UNITS = "Abschnitt|Unterabschnitt|Kapitel|Teil|Buch|Titel|Untertitel"
 ORDINALS = "Erst|Zweit|Dritt|Viert|Fünft|Sechst|Siebt|Siebent|Acht|Neunt|Zehnt|Elft|Zwölft"
 DIVISION = rf"(?:(?:{UNITS})\s+(?:\d+[a-z]?|[IVX]+)|(?:{ORDINALS})e[rs]?\s+(?:{UNITS}))\b"
+ROMAN = r"[IVX]+[a-z]?\.$"  # „II.“ über einem Abschnitt des Grundgesetzes
+
+
+def has_articles(sections):
+    """Zählt das Gesetz Artikel statt Paragraphen?"""
+    return bool(sections) and not sections[0].identifier.startswith("§")
 
 
 def split_law(text):
     """Zerlegt ein Gesetz in (Paragraph, Überschrift, Inhalt, Gliederung davor wie 'Abschnitt 2')."""
     text = re.sub(r"^[ \t]*Nichtamtliches Inhaltsverzeichnis[ \t]*$", "", text, flags=re.M)
     # Eine Zeile, die mit einem Verweis beginnt ("§ 2 Absatz 1 ..."), ist keine Überschrift.
-    found = list(re.finditer(r"^[ \t]*(§\s*\d+[a-z]?)(?:[ \t]+(?!Abs|Satz|Nr\.|Nummer|Buchst|und |bis )(.*))?$", text, re.M))
+    found, articles = (list(re.finditer(rf"^[ \t]*({sign}\s*\d+[a-z]?)(?:[ \t]+(?!Abs|Satz|Nr\.|Nummer|Buchst|und |bis {more})(.*))?$", text, re.M))
+                       for sign, more in (("§", ""), (ARTICLE, "|de[rs] ")))
+    # Ein einzelner Artikel vor dem ersten Paragraphen ist der eines Mantelgesetzes.
+    division = DIVISION
+    if articles and (not found or len([a for a in articles if a.start() < found[0].start()]) > 1):
+        found, division = articles, rf"(?:{DIVISION}|{ROMAN})"
     # Eine Inhaltsübersicht nennt alle Paragraphen schon einmal, aber ohne Sätze.
     again = next((n for n, h in enumerate(found) if n and paragraph_key(h[1]) == paragraph_key(found[0][1])), 0)
     if again and not re.search(r"\.[ \t]*$", text[found[0].start():found[again].start()], re.M):
@@ -41,21 +61,33 @@ def split_law(text):
     for head in found:
         if not heads or order(paragraph_key(head[1])) > order(paragraph_key(heads[-1][1])):
             heads.append(head)
-    ends = [h.start() for h in heads[1:]] + [len(text)]
+    # Anlagen und Schlussformel stehen für sich, sonst verschwänden sie mit dem letzten Paragraphen.
+    tail = []
+    for annex in re.finditer(rf"^[ \t]*({ANNEX})[ \t]*(\(?zu .*)?$", text[heads[-1].end():] if heads else "", re.M):
+        if tail or re.search(r"[.:;)“][ \t]*\n\s*$", text[:heads[-1].end() + annex.start()]):
+            tail.append(annex)
+    ends = [h.start() for h in heads[1:]] + [heads[-1].end() + a.start() for a in tail] + [len(text)] if heads else []
     # Vor dem ersten Paragraphen: nur die Gliederung, nicht Name, Datum und Inhaltsübersicht.
     front = [l.strip() for l in text[:heads[0].start()].splitlines() if l.strip()] if heads else []
     front = front[max((n + 1 for n, l in enumerate(front) if l.startswith("§")), default=0):]
-    first = next((n for n, l in enumerate(front) if re.match(DIVISION, l)), len(front))
+    first = next((n for n, l in enumerate(front) if re.match(division, l)), len(front))
     sections, above = [], "\n".join(front[first:])
     for h, end in zip(heads, ends):
         lines = [l.strip() for l in text[h.end():end].splitlines() if l.strip()]
         # Gliederungsüberschriften stehen am Ende des vorigen Paragraphen, gehören aber zum nächsten.
-        cut = next((n for n, l in enumerate(lines) if re.match(DIVISION, l) and not any(x[-1] in ".,;:" for x in lines[n:])), len(lines))
+        cut = len(lines) if end == len(text) else \
+            next((n for n, l in enumerate(lines) if re.match(division, l) and not any(x[-1] in ".,;:" and not re.match(ROMAN, x) for x in lines[n:])), len(lines))
         title, content = (h[2] or "").strip(), "\n".join(lines[:cut])
         if not title:
             title, content = split_heading(paragraph_key(h[1]), title, content)
         sections.append((h[1], title, content, above))
         above = "\n".join(lines[cut:])
+    for annex, start in zip(tail, ends[len(heads) - 1:]):
+        end = next((e for e in ends if e > start), len(text))
+        lines = [l.strip() for l in text[start:end].splitlines()[1:] if l.strip()]
+        title = (annex[2] or "").strip() or (lines.pop(0) if lines and lines[0].startswith("(zu ") else "")
+        sections.append((" ".join(annex[1].split()), title, "\n".join(lines), above))
+        above = ""
     return sections
 
 
@@ -73,10 +105,17 @@ def without_page_headers(amendments):
     return re.sub(r"^(?:Bundesgesetzblatt Jahrgang .*|[ \t]*Seite \d+ von \d+[ \t]*)\n?", "", amendments, flags=re.M)
 
 
+def article_parts(amendments):
+    """Das Änderungsgesetz an seinen Artikelüberschriften geteilt. Artikel im neuen Wortlaut („Artikel 91e“ im Grundgesetz) zählen nicht."""
+    quotes = [m.span() for m in re.finditer(QUOTE, amendments)]
+    cuts = [m.start() for m in re.finditer(r"^[ \t]*Artikel[ \t]+(?:\d+[a-z]?|\[Nummer\])[ \t]*$", amendments, re.M)
+            if not any(start < m.start() < end for start, end in quotes)]
+    return [part for a, b in zip([0, *cuts], [*cuts, len(amendments)]) if (part := amendments[a:b]).strip()]
+
+
 def split_articles(amendments):
     """Artikel eines Mantelgesetzes als [(Überschrift, Text)]. Artikel ohne Änderungsbefehl (Inhaltsübersicht) fehlen."""
-    parts = re.split(r"^(?=[ \t]*Artikel[ \t]+\d+[a-z]?[ \t]*$)", amendments, flags=re.M)
-    return [(" · ".join(part.strip().splitlines()[:2]), part) for part in parts
+    return [(" · ".join(part.strip().splitlines()[:2]), part) for part in article_parts(amendments)
             if re.match(r"\s*Artikel\s+\d", part) and re.search(r"\b(?:geändert|gefasst|ersetzt|eingefügt|angefügt|aufgehoben|gestrichen)\b", part)]
 
 
@@ -291,7 +330,7 @@ def scope(content, selector):
             ranges = [(start, end)]
     elif part:
         rest += part[0]
-    rest = re.sub(r"§+\s*\d+[a-z]?|\b(?:nach|in|im|dem|den|der|die|neuen|am|Ende|von)\b|[\s,.]", "", rest, flags=re.I)
+    rest = re.sub(rf"(?:§+|{ARTICLE})\s*\d+[a-z]?|\b(?:nach|in|im|dem|den|der|die|neuen|am|Ende|von)\b|[\s,.]", "", rest, flags=re.I)
     return ranges, not rest
 
 
@@ -404,11 +443,14 @@ def insert(content, position, new, after_list=False):
 
 def split_heading(key, title, text):
     """Trennt '§ 1a' und Überschrift vom neuen Wortlaut eines ganzen Paragraphen."""
-    title = "" if title.startswith("§") and paragraph_key(title) == title.strip("§ ") else title
-    title = " ".join(re.sub(rf"^§\s*{key}\s+", "", title).split())
+    title = "" if re.fullmatch(rf"{SIGN}\s*{key}", title.strip()) else title
+    title = " ".join(re.sub(rf"^{SIGN}\s*{key}\s+", "", title).split())
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if lines and re.fullmatch(rf"§\s*{key}", lines[0]):
+    head = lines and re.fullmatch(rf"{SIGN}\s*{key}(?:\s+({TITLE}))?", lines[0])
+    if head and (len(lines) > 1 or not head[1]):
         lines = lines[1:]
+        if head[1]:
+            return head[1], "\n".join(lines)
     if len(lines) > 1 and (lines[0] == title or not title and lines[0][-1] not in ".,;:" and not re.match(ENUM, lines[0])):
         title, lines = lines[0], lines[1:]
     return title, "\n".join(lines)
@@ -428,3 +470,30 @@ def diff(old, new):
             side += [(True, "".join(words[start:position])), (False, "".join(words[position:position + size]))]
         x, y = i + size, j + size
     return tuple([piece for piece in side if piece[1]] for side in pieces)
+
+
+# Gliederung des Änderungsgesetzes
+
+DEPTHS = (*LEVELS, ("Dreifachbuchstabe", "(?:" + "|".join(c * 3 for c in "abcdefghijklmnopqrstuvwxyz") + r")\)"))
+
+
+def entries(text):
+    """Glieder als [(Tiefe, Bezeichnung, Anfang, Anfang des eigenen Texts)], Tiefe -1 ist der Einleitungssatz. Zitate bleiben ganz."""
+    quotes, result, position = [m.span() for m in re.finditer(QUOTE, text)], [(-1, "", 0, 0)], 0
+    for line in text.splitlines(keepends=True):
+        inside = any(start < position < end for start, end in quotes)
+        # "22. Dezember" am Zeilenanfang ist ein Datum.
+        found = None if inside else next(((depth, m) for depth, (_, pattern) in enumerate(DEPTHS)
+                                          if (m := re.match(rf"\s*({pattern})\s+(?!(?:{MONTHS})\b)", line))), None)
+        if found:
+            depth, m = found
+            result.append((depth, f"{DEPTHS[depth][0]} {m[1].strip(').')}", position, position + m.end()))
+        position += len(line)
+    return result
+
+
+def commands(text):
+    """Glieder mit Text: [(Tiefe, Bezeichnung, Text)]"""
+    found = entries(text)
+    ends = [start for _, _, start, _ in found[1:]] + [len(text)]
+    return [(depth, name, text[body:end]) for (depth, name, _, body), end in zip(found, ends)]

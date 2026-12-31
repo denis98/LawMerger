@@ -9,10 +9,9 @@ from itertools import groupby
 from string import ascii_lowercase
 from typing import Callable, NamedTuple
 
-from graph import Instruction, LawSection, change, drop, insert_text, process
-from lawtext import LEVELS, Unresolved, find, items, order, paragraph_key, scope, sentences, split_law, subsections
+from graph import EDITS, Instruction, LawSection, process
+from lawtext import LEVELS, SIGN, Unresolved, find, has_articles, items, order, paragraph_key, scope, sentences, split_law, subsections
 
-EDITS = {"change": change, "drop": drop, "insert": insert_text}
 ARTICLES = {"Absatz": ("der", "Der", "folgender"), "Nummer": ("die", "Die", "folgende"),
             "Buchstabe": ("der", "Der", "folgender"), "Doppelbuchstabe": ("der", "Der", "folgender")}
 PLURAL = {"Absatz": "Absätze", "Nummer": "Nummern", "Buchstabe": "Buchstaben", "Doppelbuchstabe": "Doppelbuchstaben"}
@@ -115,8 +114,8 @@ def chunks(old, new):
 class Drafter:
     """Ändert content Befehl für Befehl zur neuen Fassung und merkt sich die Befehle."""
 
-    def __init__(self, section):
-        self.name, self.content = f"§ {paragraph_key(section.identifier)}", section.content
+    def __init__(self, name, content):
+        self.name, self.content = name, content
         self.commands, self.instructions = [], []
 
     def apply(self, operation, selector="", **values):
@@ -157,7 +156,7 @@ class Drafter:
                 if not new.title:
                     raise Unresolved("Eine Überschrift lässt sich nur mit dem Paragraphen streichen")
                 self.instructions.append(Instruction(law="", paragraph=self.name, operation="change", title=new.title))
-                self.add([self.name], lambda rest: f"Die Überschrift{f' des {rest}' if rest else ''} wird wie folgt gefasst:\n{cite(new.title)}")
+                self.add([self.name], lambda rest: f"Die Überschrift{f' des {rest}'.replace('Artikel', 'Artikels') if rest else ''} wird wie folgt gefasst:\n{cite(new.title)}")
             if flat(old.content) == flat(new.content):
                 return
             target, here = subsections(new.content), [self.name]
@@ -168,7 +167,7 @@ class Drafter:
             else:
                 if not subsections(self.content):
                     self.apply("insert", "am Anfang", newvalue="(1)")
-                    self.add(here, lambda rest: f"Der Wortlaut{f' des {rest}' if rest else ''} wird Absatz 1.")
+                    self.add(here, lambda rest: f"Der Wortlaut{f' des {rest}'.replace('Artikel', 'Artikels') if rest else ''} wird Absatz 1.")
                 now = [(f"({key})", self.content[a:b]) for key, a, b in subsections(self.content)]
                 self.units(here, "Absatz", now, [(f"({key})", new.content[a:b]) for key, a, b in target], self.sentences)
             self.check(here, new.content)
@@ -222,7 +221,7 @@ class Drafter:
                 verb, quoted = counted(len(labels), "wird", "werden"), "\n".join(text for _, text in fresh)
                 if previous and not remaining and not tail:
                     self.add(path, lambda rest, v=verb, w=what_new, q=quoted:
-                             (f"Dem {rest} {v} {w} angefügt" if rest and rest[0] == "§" or rest.startswith("Absatz") else
+                             (f"Dem {rest} {v} {w} angefügt" if rest.startswith(("§", "Artikel", "Absatz")) else
                               f"In {refer(rest, 'dem neuen')} {v} {w} angefügt" if rest else f"{w[0].upper()}{w[1:]} {v} angefügt") + f":\n{cite(q)}")
                 else:
                     lead, anchor = ("Nach", name(previous)) if previous else ("Vor", name(old[0][0]))
@@ -430,7 +429,7 @@ def outline(commands, depth=0, level=0, law=""):
 def law_name(law):
     """Erste Zeile des Gesetzestexts, falls sie ein Name ist."""
     first = next((line.strip() for line in law.splitlines() if line.strip()), "")
-    return "" if first.startswith("§") else re.sub(r"\s*\(Auszug\)$", "", first)
+    return "" if re.match(rf"{SIGN}\s*\d", first) else re.sub(r"\s*\(Auszug\)$", "", first)
 
 
 def heading(name):
@@ -441,29 +440,33 @@ def heading(name):
         return f"Die {name}", f"der {name}"
     if re.search(r"(?:gesetz|buch)$", name):
         return f"Das {name}", f"des {name}{'es' if name.endswith('gesetz') else 's'}"
+    # „Grundgesetz für die Bundesrepublik Deutschland“
+    if m := re.match(r"(\w*gesetz)( (?:für|zum|zur) .*)", name):
+        return f"Das {name}", f"des {m[1]}es{m[2]}"
     return name, name
 
 
 def sections_of(law):
     sections = [LawSection(law="", identifier=i, title=t, content=c, above=above) for i, t, c, above in split_law(law)]
     if not sections:
-        raise ValueError("Im Gesetzestext wurde kein Paragraph gefunden (Zeilen, die mit „§ 1“ beginnen).")
+        raise ValueError("Im Gesetzestext wurde kein Paragraph und kein Artikel gefunden (Zeilen, die mit „§ 1“ oder „Artikel 1“ beginnen).")
     return sections
 
 
 def draft(old_law, new_law, name=""):
     """Artikel eines Änderungsgesetzes, der old_law zu new_law macht."""
-    old = {paragraph_key(s.identifier): s for s in sections_of(old_law)}
-    new = {paragraph_key(s.identifier): s for s in sections_of(new_law)}
+    all_old, all_new = sections_of(old_law), sections_of(new_law)
+    sign = "Artikel" if has_articles(all_old) else "§"
+    old, new = ({key: s for s in part if (key := paragraph_key(s.identifier))[0].isdigit()} for part in (all_old, all_new))
     commands, instructions = [], []
     for key in sorted({**old, **new}, key=order):
-        label = f"§ {key}"
+        label = f"{sign} {key}"
         before, after = old.get(key), new.get(key)
         if after and not flat(after.content) and before and flat(before.content) or before and flat(before.content) and not after:
             instructions.append(Instruction(law="", paragraph=label, operation="drop"))
             commands.append(Command((label,), lambda rest: f"{rest} wird aufgehoben."))
         elif before and after:
-            drafter = Drafter(before)
+            drafter = Drafter(label, before.content)
             drafter.section(before, after)
             commands += drafter.commands
             instructions += drafter.instructions
@@ -473,27 +476,30 @@ def draft(old_law, new_law, name=""):
             smaller = [k for k in {**old, **new} if order(k) < order(key)]
             larger = [k for k in old if order(k) > order(key)]
             where = "Folgender {} wird angefügt" if not larger else \
-                f"Nach § {max(smaller, key=order)} wird folgender {{}} eingefügt" if smaller else \
-                f"Vor § {min(larger, key=order)} wird folgender {{}} eingefügt"
+                f"Nach {sign} {max(smaller, key=order)} wird folgender {{}} eingefügt" if smaller else \
+                f"Vor {sign} {min(larger, key=order)} wird folgender {{}} eingefügt"
             commands.append(Command((), lambda rest, w=where.format(label), t=text: f"{w}:\n{cite(t)}"))
     hints = []
-    preamble = lambda law: flat(re.split(r"^[ \t]*§", law, maxsplit=1, flags=re.M)[0])
+    preamble = lambda law: flat(re.split(rf"^[ \t]*{SIGN}", law, maxsplit=1, flags=re.M)[0])
     if preamble(old_law) != preamble(new_law):
         hints.append("Änderungen vor dem ersten Paragraphen (Name, Inhaltsübersicht) sind nicht enthalten.")
     if [s.above for s in old.values() if s.above] != [s.above for s in new.values() if s.above]:
         hints.append("Änderungen an Gliederungsüberschriften (Abschnitt, Kapitel …) sind nicht enthalten.")
+    annexes = lambda sections: [(s.identifier, s.title, flat(s.content)) for s in sections if not paragraph_key(s.identifier)[0].isdigit()]
+    if annexes(all_old) != annexes(all_new):
+        hints.append("Änderungen an Anlagen sind nicht enthalten.")
     if not commands:
-        return Draft("", hints, [], list(old.values()), list(new.values()))
+        return Draft("", hints, [], all_old, all_new)
     subject, genitive = heading(name.strip())
     citation = "[Datum, Fundstelle, letzte Änderung]"
     body = outline(commands, law=f"{genitive} {citation}")
     if citation not in body:
         body = f"{subject} {citation} wird wie folgt geändert:\n{body}"
     text = f"Artikel [Nummer]\nÄnderung {genitive}\n{body}"
-    return Draft(text, hints, verify(old, new, text, instructions), list(old.values()), list(new.values()))
+    return Draft(text, hints, verify(old, new, text, instructions, sign), all_old, all_new)
 
 
-def verify(old, new, text, instructions):
+def verify(old, new, text, instructions, sign):
     """Gegenprobe: arbeitet alle Befehle in die bisherige Fassung ein; liefert die Paragraphen, die dann nicht stimmen."""
     cited = [i.model_copy(update={f: half_quotes(getattr(i, f)) for f in ("oldvalue", "newvalue", "title")}) for i in instructions]
     state = {"sections": list(old.values()), "instructions": cited, "problems": [], "amendments": text}
@@ -501,4 +507,4 @@ def verify(old, new, text, instructions):
         state |= process(state, lambda content, inst: EDITS[inst.operation](content, inst, no_model))
     result = {paragraph_key(s.identifier): (s.title, flat(s.content)) for s in state["sections"] if flat(s.content)}
     target = {key: (s.title, flat(s.content)) for key, s in new.items() if flat(s.content)}
-    return [f"§ {key}" for key in sorted({**result, **target}, key=order) if result.get(key) != target.get(key)]
+    return [f"{sign} {key}" for key in sorted({**result, **target}, key=order) if result.get(key) != target.get(key)]
