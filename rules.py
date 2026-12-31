@@ -4,7 +4,7 @@ from difflib import SequenceMatcher
 
 from draft import EDITS, flat, no_model
 from graph import Instruction, parse_original_law, process
-from lawtext import ENUM, PART, QUOTE, order, paragraph_key, without_page_headers
+from lawtext import PART, QUOTE, order, paragraph_key, without_page_headers
 from tree import commands
 
 # „Nummer 5 Satz 1“ ist ein Satz in der Nummer, „Satz 1 Nummer 5“ eine Nummer im Satz.
